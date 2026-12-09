@@ -1,4 +1,4 @@
 mcp==2.3.0
-httpx==0.28.1
-asyncssh==2.24.1
-uvicorn==0.54.0
+httpx==0.29.0
+asyncssh==2.24.2
+uvicorn==0.55.0
