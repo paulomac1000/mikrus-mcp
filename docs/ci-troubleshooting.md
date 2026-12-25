@@ -227,17 +227,32 @@ repo-namespaced wrapper root that the session itself creates:
 ```
 
 The session removes its own wrapper at finish (only while it holds no
-retained `pytest-*` directories and contains nothing it did not create).
-Reclaim residue ONLY by this procedure:
+retained `pytest-*` directories and contains nothing it did not create —
+pytest's own `pytest-current` symlink inside `pytest-of-<user>` is
+recognized and removed with the wrapper). Reclaim residue ONLY by this
+procedure:
 
 1. Read the probed filesystem from the `ENVIRONMENT-ADMISSION:` message.
+   Recovery applies to THAT filesystem (the temproot actually used) — an
+   operator-provided `PYTEST_DEBUG_TEMPROOT` override or an explicit
+   `--basetemp` destination is NOT repository-owned merely because this
+   repository used it; reclaim directories inside such overrides only if
+   you created them for this repository's sessions.
 2. List `mikrus-mcp-pytest-<pid>-<epoch>` directories directly under that
    filesystem's temporary root — these are the only candidates; ignore the
    shared `pytest-of-<user>` root entirely.
-3. Verify per candidate: the embedded `<pid>` is not a running process (or
-   is your own dead session), the path is owned by your UID, is not a
-   symlink, and was created by a mikrus-mcp session you performed.
-4. Remove exactly the verified wrapper directories, then independently
+3. Verify per candidate, immediately before removal: the embedded `<pid>`
+   is not a running process AND has no surviving child process still using
+   the directory (check child pids / open files, not just the pid alone);
+   the path is owned by your UID; it is not a symlink (use `ls -ld`, not
+   `ls -l`); and its contents are structurally pytest-produced — only
+   `pytest-of-<user>` directories, numbered `pytest-<N>` directories,
+   `pytest-current` symlinks, and pytest's own test-artifact entries inside
+   numbered directories. Unknown entries mean unknown ownership: do not
+   remove that wrapper.
+4. Remove exactly the verified wrapper directories (a plain
+   `rm -rf <one verified wrapper>` is acceptable at this point BECAUSE the
+   structural verification passed for that exact path), then independently
    re-read the directory listing to confirm removal.
 
 Never delete the whole `pytest-of-<user>` root, any `pytest-<N>` numbered

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import stat
 import sys
 import tempfile
@@ -92,64 +91,105 @@ def release_session_temproot() -> bool:
 
     Identity: the wrapper's current directory entry (obtained via
     ``lstat`` — symlinks are never followed) must still be the directory
-    recorded at creation (same device and inode). A substituted path —
-    whether a symlink or a recreated ordinary directory — fails closed.
+    recorded at creation (same device and inode), re-verified immediately
+    before mutation. A substituted path fails closed.
 
-    Contents: only the structure pytest itself produces under our temproot
-    is removable — ``pytest-of-<user>`` directories that no longer contain
-    numbered residue, and the ``pytest-current`` symlink. A numbered
-    directory anywhere (retained debug evidence of a failing or
-    interrupted session), any unrecognized entry at any inspected level,
-    or any inspection error keeps the wrapper untouched. Returns ``True``
-    only when removal succeeded and an independent ``lexists`` readback
-    confirms absence.
+    Contents: a narrow structural scan — the wrapper may contain only
+    ``pytest-of-<user>`` directories holding the ``pytest-current`` symlink
+    or nothing, and the ``pytest-current`` symlink at the top level. A
+    numbered directory anywhere (retained debug evidence of a failing or
+    interrupted session), any unrecognized entry, or any inspection error
+    retains the wrapper untouched. Removal uses only ``unlink`` on the
+    recognized symlink and ``rmdir`` on empty directories — there is no
+    recursive deletion, so content that appears after the scan makes the
+    removal fail closed instead of being consumed. Returns ``True`` only
+    when removal succeeded and an independent ``lexists`` readback
+    confirms absence. Session ownership state and the generated override
+    entry are reset after the decision either way, so a retained wrapper
+    never attaches the next in-process session; the operator-facing
+    recovery procedure lives in docs/ci-troubleshooting.md.
     """
     global _session_temproot, _session_temproot_identity
     global _session_temproot_generated_override
     wrapper = _session_temproot
     identity = _session_temproot_identity
+
+    def _retain(reason: str) -> bool:
+        # Detach this session from the wrapper regardless of retention, so
+        # the next session always establishes its own fresh boundary.
+        global _session_temproot, _session_temproot_identity
+        global _session_temproot_generated_override
+        _session_temproot = None
+        _session_temproot_identity = None
+        if _session_temproot_generated_override:
+            if os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(wrapper):
+                os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
+            _session_temproot_generated_override = False
+        print(
+            f"mikrus-mcp session temproot retained (not removed): {reason}; "
+            "recovery per docs/ci-troubleshooting.md",
+            file=sys.stderr,
+        )
+        return False
+
     if wrapper is None or identity is None:
         return False
     try:
         current = os.lstat(wrapper)
         if not stat.S_ISDIR(current.st_mode):
-            return False  # substituted by a symlink: never follow
+            return _retain(f"substituted by non-directory at {wrapper}")
         if (current.st_dev, current.st_ino) != identity:
-            return False  # substituted by a recreated directory
+            return _retain(f"identity mismatch at {wrapper} (recreated after creation)")
+        symlinks: list[Path] = []
+        empty_dirs: list[Path] = []
         with os.scandir(wrapper) as top:
             for entry in top:
-                if entry.name == "pytest-current" and entry.is_symlink(follow_symlinks=False):
+                if entry.name == "pytest-current" and entry.is_symlink():
+                    symlinks.append(Path(entry.path))
                     continue
                 if entry.is_dir(follow_symlinks=False) and _PYTEST_OF_RE.fullmatch(entry.name):
                     with os.scandir(entry.path) as inner:
                         for sub in inner:
+                            if sub.name == "pytest-current" and sub.is_symlink():
+                                symlinks.append(Path(sub.path))
+                                continue
                             if sub.is_dir(follow_symlinks=False) and _NUMBERED_RE.fullmatch(
                                 sub.name
                             ):
-                                return False  # retained debug residue
-                            return False  # unrecognized inside pytest-of-*
+                                return _retain(
+                                    "retained numbered debug residue of a failing or "
+                                    "interrupted session"
+                                )
+                            return _retain(f"unrecognized entry {sub.path}")
+                    empty_dirs.append(Path(entry.path))
                     continue
-                return False  # unknown-owned entry: refuse, mutate nothing
-        # Re-verify identity immediately before mutation.
+                return _retain(f"unrecognized entry {entry.path}")
+    except OSError as error:
+        return _retain(f"inspection failed: {error!r}")
+    # Re-verify identity immediately before mutation.
+    try:
         current = os.lstat(wrapper)
         if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != identity:
-            return False
-        shutil.rmtree(wrapper)
+            return _retain("identity changed between inspection and removal")
+        for path in symlinks:
+            os.unlink(path)
+        # Deepest first; rmdir refuses any non-empty directory, so content
+        # that appeared after the scan fails closed instead of being
+        # consumed — there is no recursive deletion in this path.
+        for path in sorted(empty_dirs, key=lambda p: len(p.parts), reverse=True):
+            os.rmdir(path)
+        os.rmdir(wrapper)
     except OSError as error:
-        print(
-            f"mikrus-mcp session temproot cleanup failed for {wrapper}: {error!r}; "
-            "the owned wrapper is retained for recovery per docs/ci-troubleshooting.md",
-            file=sys.stderr,
-        )
-        return False
+        return _retain(f"removal failed: {error!r}")
+    if os.path.lexists(wrapper):
+        return _retain("readback failed: path still present after removal")
     _session_temproot = None
     _session_temproot_identity = None
     if _session_temproot_generated_override:
-        # Only the override this session generated is removed; an
-        # operator-provided value was never touched.
-        os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
+        if os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(wrapper):
+            os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
         _session_temproot_generated_override = False
-    return not os.path.lexists(wrapper)
+    return True
 
 
 @pytest.fixture
