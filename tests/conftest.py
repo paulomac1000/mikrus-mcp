@@ -156,7 +156,8 @@ def release_session_temproot() -> bool:
         return False
 
     open_fds: list[int] = []  # dirfds closed in the outer finally
-    symlinks: list[tuple[str, int, int, int]] = []  # name, parent fd, dev, ino
+    # (name, parent fd, slink dev, slink ino, intermediate dev, intermediate ino)
+    symlinks: list[tuple[str, int, int, int, int, int]] = []
     empty_dirs: list[tuple[str, int, int, int]] = []  # basename, wrapper fd, dev, ino
     mutation_error: str | None = None
     try:
@@ -177,7 +178,7 @@ def release_session_temproot() -> bool:
                         if entry.name == "pytest-current" and entry.is_symlink():
                             top_stat = os.lstat(entry.name, dir_fd=wrapper_fd)
                             symlinks.append(
-                                (entry.name, wrapper_fd, top_stat.st_dev, top_stat.st_ino)
+                                (entry.name, wrapper_fd, top_stat.st_dev, top_stat.st_ino, 0, 0)
                             )
                             continue
                         if not (
@@ -214,6 +215,8 @@ def release_session_temproot() -> bool:
                                             inner_fd,
                                             sub_stat.st_dev,
                                             sub_stat.st_ino,
+                                            intermediate_identity[0],
+                                            intermediate_identity[1],
                                         )
                                     )
                                     continue
@@ -236,7 +239,21 @@ def release_session_temproot() -> bool:
                             break
             # ---- Phase 2: mutations, each re-verified immediately before ----
             if mutation_error is None:
-                for name, parent_fd, dev, ino in symlinks:
+                for name, parent_fd, dev, ino, inter_dev, inter_ino in symlinks:
+                    if inter_dev or inter_ino:
+                        # Inner symlink: re-verify intermediate binding
+                        inter_basename = name.rsplit("/", 1)[0] if "/" in name else "."
+                        try:
+                            inter_check = os.lstat(inter_basename, dir_fd=wrapper_fd)
+                        except OSError:
+                            mutation_error = f"intermediate no longer bound: {name}"
+                            break
+                        if not stat.S_ISDIR(inter_check.st_mode) or (
+                            inter_check.st_dev,
+                            inter_check.st_ino,
+                        ) != (inter_dev, inter_ino):
+                            mutation_error = f"intermediate relocated or substituted: {name}"
+                            break
                     link_stat = os.lstat(name, dir_fd=parent_fd)
                     if not stat.S_ISLNK(link_stat.st_mode):
                         mutation_error = f"recognized symlink replaced by a regular entry: {name}"
