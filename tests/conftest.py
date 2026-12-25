@@ -96,10 +96,21 @@ def inode_admission_failure(
 
 def _admission_refusal(config: pytest.Config) -> str | None:
     """Admission decision for this session: an explicit ``--basetemp``
-    always takes precedence over the default temporary root."""
-    probe = _explicit_basetemp_filesystem(config)
-    if probe is None:
-        probe = _session_basetemp_filesystem()
+    always takes precedence over the default temporary root. Filesystem
+    discovery failures (unusable temporary directory, unresolvable
+    destination) refuse fail-closed with the environment classification
+    instead of surfacing as unclassified infrastructure errors."""
+    try:
+        probe = _explicit_basetemp_filesystem(config)
+        if probe is None:
+            probe = _session_basetemp_filesystem()
+    except OSError as error:
+        return (
+            "ENVIRONMENT-ADMISSION: cannot determine the effective "
+            f"temporary filesystem ({error}); refusing to start "
+            "fail-closed. This is an environment precondition failure, "
+            "not a product test failure."
+        )
     # Looked up at call time so deterministic fault injection (a
     # monkeypatched os.statvfs) reaches the admission decision in-process.
     return inode_admission_failure(probe, statvfs_fn=os.statvfs)

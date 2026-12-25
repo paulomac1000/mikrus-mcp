@@ -143,6 +143,17 @@ from conftest import pytest_configure  # noqa: E402
 fake = _RecordingFake({exact_paths!r}, {default!r})
 os.statvfs = fake
 
+import tempfile  # noqa: E402
+
+if {patch_gettempdir}:
+    def _broken_gettempdir():
+        raise OSError(2, {gettempdir_error!r})
+    tempfile.gettempdir = _broken_gettempdir
+if {patch_abspath}:
+    def _broken_abspath(p):
+        raise OSError(13, {abspath_error!r})
+    os.path.abspath = _broken_abspath
+
 os.chdir({cwd!r})
 
 import pytest  # noqa: E402
@@ -158,7 +169,7 @@ class _Cfg:
 try:
     pytest_configure(_Cfg())
 except _pytest.outcomes.Exit as stop:
-    print("REFUSED", str(stop).split(":", 1)[0])
+    print("REFUSED", str(stop))
     print("PROBED", " ".join(fake.probed))
     sys.exit(stop.returncode if isinstance(stop.returncode, int) else 1)
 print("ADMITTED")
@@ -173,6 +184,9 @@ def _run_gate_probe(
     cwd: str,
     exact_paths: dict[str, os.statvfs_result],
     default: os.statvfs_result,
+    gettempdir_error: str | None = None,
+    abspath_error: str | None = None,
+    temproot: str | None = "/tmp",
 ) -> subprocess.CompletedProcess[str]:
     driver = _DRIVER.format(
         tests_dir=str(REPO_TESTS),
@@ -182,11 +196,18 @@ def _run_gate_probe(
         rootpath=str(REPO_ROOT),
         exact_paths={p: tuple(f) for p, f in exact_paths.items()},
         default=tuple(default),
+        patch_gettempdir=gettempdir_error is not None,
+        gettempdir_error=gettempdir_error or "",
+        patch_abspath=abspath_error is not None,
+        abspath_error=abspath_error or "",
     )
     env = dict(os.environ)
     # Keep the driver's real temporary directory discovery away from the
-    # probe filesystems; the injected fakes decide admission.
-    env["PYTEST_DEBUG_TEMPROOT"] = "/tmp"
+    # probe filesystems; the injected fakes decide admission. Tests that
+    # exercise the discovery path itself unset the override.
+    env.pop("PYTEST_DEBUG_TEMPROOT", None)
+    if temproot is not None:
+        env["PYTEST_DEBUG_TEMPROOT"] = temproot
     return subprocess.run(  # noqa: S603
         [sys.executable, "-c", driver],
         capture_output=True,
@@ -280,6 +301,47 @@ def test_lifecycle_explicit_basetemp_takes_precedence(tmp_path: Path) -> None:
     assert "ADMITTED" not in exhausted_destination.stdout
     assert "REFUSED ENVIRONMENT-ADMISSION" in exhausted_destination.stdout
     assert f"PROBED {destination_probe}" in exhausted_destination.stdout
+
+
+def test_lifecycle_tempdir_discovery_failure_refuses_classified(
+    tmp_path: Path,
+) -> None:
+    """R3-F01: when Python's temporary-directory discovery cannot find a
+    usable directory (e.g. inode exhaustion of every candidate), the gate
+    must refuse fail-closed with the environment classification and exit 4
+    instead of leaking an unclassified FileNotFoundError."""
+    done = _run_gate_probe(
+        collectonly=False,
+        basetemp=None,
+        cwd=str(tmp_path),
+        exact_paths={},
+        default=_statvfs(f_files=1_048_576, f_favail=MIN_FREE_INODES),
+        gettempdir_error="No usable temporary directory found",
+        temproot=None,
+    )
+    assert done.returncode == 4
+    assert "REFUSED ENVIRONMENT-ADMISSION" in done.stdout
+    assert "cannot determine the effective temporary filesystem" in done.stdout
+    assert "No usable temporary directory" in done.stdout
+
+
+def test_lifecycle_explicit_discovery_failure_refuses_classified(
+    tmp_path: Path,
+) -> None:
+    """R3-F01: an unresolvable explicit --basetemp destination (path
+    resolution failing with OSError) must also produce the classified
+    fail-closed refusal."""
+    done = _run_gate_probe(
+        collectonly=False,
+        basetemp="relative-tmp",
+        cwd=str(tmp_path),
+        exact_paths={},
+        default=_statvfs(f_files=1_048_576, f_favail=MIN_FREE_INODES),
+        abspath_error="Permission denied",
+    )
+    assert done.returncode == 4
+    assert "REFUSED ENVIRONMENT-ADMISSION" in done.stdout
+    assert "cannot determine the effective temporary filesystem" in done.stdout
 
 
 def test_lifecycle_end_to_end_real_pytest_session() -> None:
