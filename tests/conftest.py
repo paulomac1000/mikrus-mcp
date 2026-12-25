@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 # mounts commonly cap inodes near 1M while bytes remain available, so the
 # admission check tracks free inodes, not bytes. 262144 is ~1.5x one
 # session's measured allocation and leaves headroom for smoke tests and
-# concurrent consumers.
+# concurrent consumers. Deliberate, documented value; pinned by regression.
 MIN_FREE_INODES = 262_144
 
 
@@ -25,16 +25,34 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
+def _existing_ancestor(path: Path) -> Path:
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    return probe
+
+
+def _explicit_basetemp_filesystem(config: pytest.Config) -> Path | None:
+    """Filesystem hosting an explicit ``--basetemp`` when one is configured,
+    else ``None``. Mirrors pytest's own resolution semantics (expanduser,
+    expandvars, rootdir-relative paths)."""
+    explicit = getattr(config.option, "basetemp", None)
+    if not explicit:
+        return None
+    raw = os.path.expandvars(os.path.expanduser(str(explicit)))
+    root = Path(raw)
+    if not root.is_absolute():
+        root = config.rootpath / root
+    return _existing_ancestor(root.resolve())
+
+
 def _session_basetemp_filesystem() -> Path:
     """Mirror pytest's own default temproot choice for this session."""
     override = os.environ.get("PYTEST_DEBUG_TEMPROOT")
     root = Path(override).resolve() if override else Path(tempfile.gettempdir()).resolve()
     if root.exists():
         return root
-    probe = root
-    while not probe.exists() and probe != probe.parent:
-        probe = probe.parent
-    return probe
+    return _existing_ancestor(root)
 
 
 def inode_admission_failure(
@@ -46,12 +64,20 @@ def inode_admission_failure(
     """Return a refusal message when the filesystem hosting ``root`` lacks
     inode headroom for one full test session, else ``None``.
 
-    Read-only by construction: the check only calls ``statvfs`` and never
-    creates, deletes, or modifies anything, so foreign and active resources
-    are unaffected. Filesystems that do not report an inode limit
+    The check never deletes or modifies anything. An unobservable
+    filesystem (``statvfs`` failure) refuses fail-closed with the
+    environment classification so admission never proceeds on unknown
+    state. Filesystems that do not report an inode limit
     (``f_files == 0``, e.g. btrfs dynamic allocation) always pass.
     """
-    observed = statvfs_fn(str(root))
+    try:
+        observed = statvfs_fn(str(root))
+    except OSError as error:
+        return (
+            "ENVIRONMENT-ADMISSION: cannot observe inode capacity on "
+            f"{root} ({error}); refusing to start fail-closed. This is an "
+            "environment precondition failure, not a product test failure."
+        )
     if observed.f_files == 0:
         return None
     if observed.f_favail < minimum_free_inodes:
@@ -68,9 +94,20 @@ def inode_admission_failure(
     return None
 
 
+def _admission_refusal(config: pytest.Config) -> str | None:
+    """Admission decision for this session: an explicit ``--basetemp``
+    always takes precedence over the default temporary root."""
+    probe = _explicit_basetemp_filesystem(config)
+    if probe is None:
+        probe = _session_basetemp_filesystem()
+    # Looked up at call time so deterministic fault injection (a
+    # monkeypatched os.statvfs) reaches the admission decision in-process.
+    return inode_admission_failure(probe, statvfs_fn=os.statvfs)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     if getattr(config.option, "collectonly", False):
         return
-    refusal = inode_admission_failure(_session_basetemp_filesystem())
+    refusal = _admission_refusal(config)
     if refusal is not None:
         pytest.exit(refusal, returncode=4)

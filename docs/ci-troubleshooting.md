@@ -158,23 +158,37 @@ until pruned by a later session finish.
 issue #56:
 
 1. `tmp_path_retention_policy = "failed"` in `pyproject.toml`. Verified
-   disposition model (measured on the pinned toolchain): a green session
-   removes its whole basetemp at session finish — zero retained residue; a
-   failing session keeps its numbered directory as bounded debug residue
-   (default `tmp_path_retention_count = 3`, lock-protected for 3 days
-   against concurrent sessions); a killed or crashed session leaves one
-   numbered directory that persists until a later non-green session advances
-   retention or it is removed manually. Cleanup does not rely on `finally`
-   blocks, so crashes never make retention worse than the default policy.
-   Fixture corpus sizes and all assertions are unchanged.
+   disposition model (measured on the pinned toolchain; applies to the
+   pytest-managed numbered basetemp under the default temporary root — an
+   explicit `--basetemp` follows different semantics and is intentionally
+   left alone at session finish): a green session removes its whole basetemp
+   at session finish — zero retained residue; a failing session keeps its
+   numbered directory as debug residue (`tmp_path_retention_count` default
+   3 is a pruning target, not an absolute bound; directories with live
+   lock files are protected for 3 days against concurrent sessions); a
+   killed or crashed session leaves one numbered directory that persists
+   until a later non-green session advances retention or it is removed
+   manually. Cleanup does not rely on `finally` blocks, so crashes never
+   make retention worse than the default policy. Fixture corpus sizes and
+   all assertions are unchanged.
 2. A session-start admission gate (`tests/conftest.py`) refuses to start the
    suite (exit code 4, message prefixed `ENVIRONMENT-ADMISSION:`) when the
-   temporary filesystem has fewer than 262,144 free inodes — classifying an
-   insufficient-environment condition as a distinct precondition failure
-   instead of a misleading product test failure. The gate is read-only
-   (statvfs only) and never deletes or modifies anything.
-3. Regression tests (`tests/unit/test_test_resources.py`) pin the policy and
-   exercise the gate with deterministic fault injection.
+   effective temporary filesystem — an explicit `--basetemp` destination if
+   given, otherwise the default temporary root — has fewer than 262,144
+   free inodes: classifying an insufficient-environment condition as a
+   distinct precondition failure instead of a misleading product test
+   failure. The gate performs no cleanup and never deletes or modifies
+   existing resources; its filesystem observation is a `statvfs` call
+   (plus Python's standard one-time temporary-directory discovery, which
+   may create a transient probe file). Unreadable filesystems refuse
+   fail-closed. The gate is an admission-time observation, not a
+   reservation: concurrent consumers can still exhaust the filesystem
+   mid-run.
+3. Regression tests (`tests/unit/test_test_resources.py`) pin the policy,
+   the threshold constant, and the gate's lifecycle integration (refusal
+   exit code, explicit-basetemp precedence, collect-only bypass,
+   fail-closed error handling) with deterministic fault injection — the
+   shared host is never driven to real ENOSPC.
 
 **Recovery.** When admission refuses, release retained pytest temporary
 directories that you own: verify no pytest process is running
