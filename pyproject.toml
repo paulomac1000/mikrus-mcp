@@ -85,6 +85,23 @@ warn_unused_configs = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# Issue #56: the unit suite allocates ~170k filesystem entries per session
+# (measured on the pinned toolchain, base f4fefbe). The default "all"
+# retention policy keeps every session's numbered directory (within a 3-day
+# lock-expiry window), so ordinary gate runs retained ~3x a session —
+# ~500k inodes — on inode-constrained tmpfs where inodes, not bytes, are the
+# binding limit. Policy "failed" removes the whole pytest-managed numbered
+# basetemp when the session passes and no explicit --basetemp was given
+# (best-effort cleanup; observed as zero residue across consecutive green
+# runs); a failing session keeps its numbered directory as debug residue
+# (tmp_path_retention_count default 3).
+# The count is a pruning target, not an absolute bound: lock-protected and
+# interrupted-session directories can survive until a later non-green
+# session advances retention or they are removed manually — see
+# docs/ci-troubleshooting.md section 5 for the disposition model and the
+# recovery procedure; the conftest admission gate refuses to start the
+# suite before the temporary filesystem runs out of inodes.
+tmp_path_retention_policy = "failed"
 markers = [
   "unit: deterministic unit tests with no external I/O",
   "smoke: application-level tests with mocked backends",
