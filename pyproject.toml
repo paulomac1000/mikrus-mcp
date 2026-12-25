@@ -92,8 +92,9 @@ asyncio_mode = "auto"
 # ~500k inodes — on inode-constrained tmpfs where inodes, not bytes, are the
 # binding limit. Policy "failed" removes the whole pytest-managed numbered
 # basetemp when the session passes and no explicit --basetemp was given
-# (zero retained residue on green runs); a failing session keeps its
-# numbered directory as debug residue (tmp_path_retention_count default 3).
+# (best-effort cleanup; observed as zero residue across consecutive green
+# runs); a failing session keeps its numbered directory as debug residue
+# (tmp_path_retention_count default 3).
 # The count is a pruning target, not an absolute bound: lock-protected and
 # interrupted-session directories can survive until a later non-green
 # session advances retention or they are removed manually — see

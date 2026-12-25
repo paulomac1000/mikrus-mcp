@@ -162,15 +162,16 @@ issue #56:
    pytest-managed numbered basetemp under the default temporary root — an
    explicit `--basetemp` follows different semantics and is intentionally
    left alone at session finish): a green session removes its whole basetemp
-   at session finish — zero retained residue; a failing session keeps its
-   numbered directory as debug residue (`tmp_path_retention_count` default
-   3 is a pruning target, not an absolute bound; directories with live
-   lock files are protected for 3 days against concurrent sessions); a
-   killed or crashed session leaves one numbered directory that persists
-   until a later non-green session advances retention or it is removed
-   manually. Cleanup does not rely on `finally` blocks, so crashes never
-   make retention worse than the default policy. Fixture corpus sizes and
-   all assertions are unchanged.
+   at session finish (pytest's cleanup is best-effort; observed as zero
+   retained residue across consecutive green runs, not an absolute
+   guarantee); a failing session keeps its numbered directory as debug
+   residue (`tmp_path_retention_count` default 3 is a pruning target, not
+   an absolute bound; directories with live lock files are protected for 3
+   days against concurrent sessions); a killed or crashed session leaves
+   one numbered directory that persists until a later non-green session
+   advances retention or it is removed manually. Cleanup does not rely on
+   `finally` blocks, so crashes never make retention worse than the default
+   policy. Fixture corpus sizes and all assertions are unchanged.
 2. A session-start admission gate (`tests/conftest.py`) refuses to start the
    suite (exit code 4, message prefixed `ENVIRONMENT-ADMISSION:`) when the
    effective temporary filesystem — an explicit `--basetemp` destination if

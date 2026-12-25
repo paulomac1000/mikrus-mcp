@@ -8,8 +8,10 @@ into ~500k retained inodes on inode-constrained tmpfs. These tests fail if
 either control is silently removed, disconnected from the pytest lifecycle,
 or changed to the wrong filesystem/exit-code/threshold semantics.
 
-Lifecycle tests run the real ``pytest_configure`` hook inside isolated
-subprocess ``pytest.main`` sessions with injected ``statvfs`` observations —
+Lifecycle tests exercise the real ``pytest_configure`` hook inside isolated
+subprocess drivers with injected ``statvfs`` observations (the direct-hook
+drivers simulate configuration-hook execution; one test drives a complete
+``pytest.main`` session end-to-end through the real exit-code path) —
 deterministic fault injection; the shared host is never driven to real
 ENOSPC.
 """
@@ -43,11 +45,13 @@ def _statvfs(*, f_files: int, f_favail: int) -> os.statvfs_result:
 
 
 def test_retention_policy_is_pinned_to_failed(pytestconfig: pytest.Config) -> None:
-    """A green session must remove its whole pytest-managed basetemp; a
-    failing session keeps its numbered directory as bounded debug residue
-    (tmp_path_retention_count default 3). The default "all" policy retains
-    every session within a 3-day lock window, which multiplied this suite's
-    ~170k-inode session footprint into ~500k retained inodes on tmpfs."""
+    """A green session removes its whole pytest-managed basetemp (best-effort
+    cleanup, observed zero residue across consecutive green runs); a failing
+    session keeps its numbered directory as debug residue, pruned per the
+    retention rules (tmp_path_retention_count default 3, lock-protected).
+    The default "all" policy retains every session within a 3-day lock
+    window, which multiplied this suite's ~170k-inode session footprint into
+    ~500k retained inodes on tmpfs."""
     assert pytestconfig.getini("tmp_path_retention_policy") == "failed"
 
 
@@ -122,20 +126,24 @@ import os, sys
 import _pytest.outcomes
 from pathlib import Path
 
-class _Fake:
-    def __init__(self, by_prefix, default):
-        self.by_prefix = by_prefix
-        self.default = default
+class _RecordingFake:
+    def __init__(self, exact_paths, default):
+        self.exact_paths = dict()
+        for p, fields in exact_paths.items():
+            self.exact_paths[os.path.abspath(p)] = tuple(fields)
+        self.default = tuple(default)
+        self.probed = []
     def __call__(self, path):
-        for prefix, fields in self.by_prefix.items():
-            if str(path).startswith(prefix):
-                return os.statvfs_result(tuple(fields))
-        return os.statvfs_result(tuple(self.default))
+        self.probed.append(os.path.abspath(path))
+        return os.statvfs_result(self.exact_paths.get(os.path.abspath(path), self.default))
 
 sys.path.insert(0, {tests_dir!r})
 from conftest import pytest_configure  # noqa: E402
 
-os.statvfs = _Fake({by_prefix!r}, {default!r})
+fake = _RecordingFake({exact_paths!r}, {default!r})
+os.statvfs = fake
+
+os.chdir({cwd!r})
 
 import pytest  # noqa: E402
 
@@ -150,11 +158,11 @@ class _Cfg:
 try:
     pytest_configure(_Cfg())
 except _pytest.outcomes.Exit as stop:
-    # pytest.main maps exit(returncode=4) to process exit 4; that mapping
-    # is proven end-to-end by test_lifecycle_end_to_end_real_pytest_session.
     print("REFUSED", str(stop).split(":", 1)[0])
-    sys.exit(4)
+    print("PROBED", " ".join(fake.probed))
+    sys.exit(stop.returncode if isinstance(stop.returncode, int) else 1)
 print("ADMITTED")
+print("PROBED", " ".join(fake.probed))
 """
 
 
@@ -162,15 +170,17 @@ def _run_gate_probe(
     *,
     collectonly: bool,
     basetemp: str | None,
-    by_prefix: dict[str, os.statvfs_result],
+    cwd: str,
+    exact_paths: dict[str, os.statvfs_result],
     default: os.statvfs_result,
 ) -> subprocess.CompletedProcess[str]:
     driver = _DRIVER.format(
         tests_dir=str(REPO_TESTS),
         collectonly=collectonly,
         basetemp=basetemp,
+        cwd=cwd,
         rootpath=str(REPO_ROOT),
-        by_prefix={p: tuple(f) for p, f in by_prefix.items()},
+        exact_paths={p: tuple(f) for p, f in exact_paths.items()},
         default=tuple(default),
     )
     env = dict(os.environ)
@@ -186,7 +196,7 @@ def _run_gate_probe(
     )
 
 
-def test_lifecycle_refusal_prevents_admission() -> None:
+def test_lifecycle_refusal_prevents_admission(tmp_path: Path) -> None:
     """Full lifecycle: the real pytest_configure hook must refuse with exit
     code 4 when the effective filesystem (default temproot) is below the
     floor — the gate is wired into the pytest lifecycle, not a dead helper."""
@@ -194,7 +204,8 @@ def test_lifecycle_refusal_prevents_admission() -> None:
     done = _run_gate_probe(
         collectonly=False,
         basetemp=None,
-        by_prefix={},
+        cwd=str(tmp_path),
+        exact_paths={},
         default=low,
     )
     assert done.returncode == 4
@@ -202,63 +213,73 @@ def test_lifecycle_refusal_prevents_admission() -> None:
     assert "ADMITTED" not in done.stdout
 
 
-def test_lifecycle_admission_with_headroom() -> None:
+def test_lifecycle_admission_with_headroom(tmp_path: Path) -> None:
     """A healthy filesystem must admit the session (no false refusal)."""
     ample = _statvfs(f_files=1_048_576, f_favail=MIN_FREE_INODES)
     done = _run_gate_probe(
         collectonly=False,
         basetemp=None,
-        by_prefix={},
+        cwd=str(tmp_path),
+        exact_paths={},
         default=ample,
     )
     assert done.returncode == 0
-    assert done.stdout.strip().endswith("ADMITTED")
+    assert "ADMITTED" in done.stdout
 
 
-def test_lifecycle_collect_only_bypasses_admission() -> None:
+def test_lifecycle_collect_only_bypasses_admission(tmp_path: Path) -> None:
     """Collection-only runs must bypass admission even below the floor."""
     low = _statvfs(f_files=1_048_576, f_favail=MIN_FREE_INODES - 1)
     done = _run_gate_probe(
         collectonly=True,
         basetemp=None,
-        by_prefix={},
+        cwd=str(tmp_path),
+        exact_paths={},
         default=low,
     )
     assert done.returncode == 0
-    assert done.stdout.strip().endswith("ADMITTED")
+    assert "ADMITTED" in done.stdout
 
 
 def test_lifecycle_explicit_basetemp_takes_precedence(tmp_path: Path) -> None:
-    """An explicit --basetemp must be probed instead of the default root:
-    a healthy explicit destination must admit even when the default
-    temproot is below the floor (no false refusal), and an exhausted
-    explicit destination must refuse even when the default temproot is
-    healthy (no false admission)."""
+    """An explicit --basetemp must be probed exactly where pinned pytest
+    resolves it (``os.path.abspath`` — process-CWD-relative) instead of the
+    default root. Both counterexamples are checked from a synthetic working
+    directory, independent of where this repository is checked out:
+    a healthy explicit destination must admit even when the default temproot
+    is below the floor (no false refusal), and an exhausted explicit
+    destination must refuse even when the default temproot is healthy (no
+    false admission)."""
     exhausted = _statvfs(f_files=1_048_576, f_favail=1)
     ample = _statvfs(f_files=1_048_576, f_favail=1_000_000)
-    # The destination lives under the repository tree (/home) so its path
-    # prefix stays distinct from the default /tmp temproot probed by the
-    # other scenario.
-    destination = str(REPO_ROOT / "test-resource-probe-destination")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    # Existing ancestor the gate must land on for the not-yet-created
+    # destination "scratch/relative-tmp".
+    destination_probe = str(scratch)
 
     healthy_destination = _run_gate_probe(
         collectonly=False,
-        basetemp=destination,
-        by_prefix={"/tmp": exhausted},  # default temproot exhausted
-        default=ample,  # explicit destination healthy
+        basetemp="relative-tmp",
+        cwd=str(scratch),
+        exact_paths={destination_probe: ample, "/tmp": exhausted},
+        default=exhausted,
     )
     assert healthy_destination.returncode == 0
-    assert healthy_destination.stdout.strip().endswith("ADMITTED")
+    assert "ADMITTED" in healthy_destination.stdout
+    assert f"PROBED {destination_probe}" in healthy_destination.stdout
 
     exhausted_destination = _run_gate_probe(
         collectonly=False,
-        basetemp=destination,
-        by_prefix={str(REPO_ROOT): exhausted},  # explicit destination exhausted
-        default=ample,  # default temproot healthy
+        basetemp="relative-tmp",
+        cwd=str(scratch),
+        exact_paths={destination_probe: exhausted, "/tmp": ample},
+        default=ample,
     )
     assert exhausted_destination.returncode == 4
     assert "ADMITTED" not in exhausted_destination.stdout
     assert "REFUSED ENVIRONMENT-ADMISSION" in exhausted_destination.stdout
+    assert f"PROBED {destination_probe}" in exhausted_destination.stdout
 
 
 def test_lifecycle_end_to_end_real_pytest_session() -> None:

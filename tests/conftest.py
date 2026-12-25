@@ -34,16 +34,16 @@ def _existing_ancestor(path: Path) -> Path:
 
 def _explicit_basetemp_filesystem(config: pytest.Config) -> Path | None:
     """Filesystem hosting an explicit ``--basetemp`` when one is configured,
-    else ``None``. Mirrors pytest's own resolution semantics (expanduser,
-    expandvars, rootdir-relative paths)."""
+    else ``None``. Resolution mirrors pinned pytest exactly
+    (``Path(os.path.abspath(...))`` — process-CWD-relative, deliberately not
+    ``resolve()`` and without user/variable expansion), then probes the
+    nearest existing ancestor (pytest removes a pre-existing destination at
+    session start, so the directory itself may not exist yet)."""
     explicit = getattr(config.option, "basetemp", None)
     if not explicit:
         return None
-    raw = os.path.expandvars(os.path.expanduser(str(explicit)))
-    root = Path(raw)
-    if not root.is_absolute():
-        root = config.rootpath / root
-    return _existing_ancestor(root.resolve())
+    root = Path(os.path.abspath(str(explicit)))
+    return _existing_ancestor(root)
 
 
 def _session_basetemp_filesystem() -> Path:
