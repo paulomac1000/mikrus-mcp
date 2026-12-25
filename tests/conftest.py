@@ -117,7 +117,9 @@ def release_session_temproot() -> bool:
     atomically by this process and bound to its ``(device, inode)``.
     POSIX offers no atomic compare-and-delete against arbitrary same-UID
     pathname mutation, so a deliberately adversarial same-UID consumer
-    could substitute paths within microseconds-wide windows. The boundary
+    could substitute paths within non-atomic verification-to-mutation
+    windows (no guaranteed upper bound: scheduling and filesystem latency
+    apply). The boundary
     defended here is pytest's prefix-based shared-root cleanup and
     accidental same-UID damage; deliberate same-UID adversarial
     substitution is outside the enforced threat model and documented in
@@ -153,33 +155,36 @@ def release_session_temproot() -> bool:
     if wrapper is None or identity is None:
         return False
 
-    open_fds: list[int] = []  # dirfds closed in the final finally
-    symlinks: list[tuple[str, int]] = []  # (name, parent dirfd)
-    empty_dirs: list[tuple[str, int]] = []  # (basename, wrapper dirfd)
-    wrapper_fd: int | None = None
-    scan_error: str | None = None
+    open_fds: list[int] = []  # dirfds closed in the outer finally
+    symlinks: list[tuple[str, int, int, int]] = []  # name, parent fd, dev, ino
+    empty_dirs: list[tuple[str, int, int, int]] = []  # basename, wrapper fd, dev, ino
+    mutation_error: str | None = None
     try:
         current = os.lstat(wrapper)
         if not stat.S_ISDIR(current.st_mode):
-            scan_error = f"substituted by non-directory at {wrapper}"
+            mutation_error = f"substituted by non-directory at {wrapper}"
         elif (current.st_dev, current.st_ino) != identity:
-            scan_error = f"identity mismatch at {wrapper} (recreated after creation)"
+            mutation_error = f"identity mismatch at {wrapper} (recreated after creation)"
         else:
+            # ---- Phase 1: strictly non-mutating structural scan ----
             wrapper_fd = os.open(wrapper, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             open_fds.append(wrapper_fd)
             if (os.fstat(wrapper_fd).st_dev, os.fstat(wrapper_fd).st_ino) != identity:
-                scan_error = f"descriptor identity mismatch at {wrapper}"
+                mutation_error = f"descriptor identity mismatch at {wrapper}"
             else:
                 with os.scandir(wrapper_fd) as top:
                     for entry in top:
                         if entry.name == "pytest-current" and entry.is_symlink():
-                            symlinks.append((entry.name, wrapper_fd))
+                            top_stat = os.lstat(entry.name, dir_fd=wrapper_fd)
+                            symlinks.append(
+                                (entry.name, wrapper_fd, top_stat.st_dev, top_stat.st_ino)
+                            )
                             continue
                         if not (
                             entry.is_dir(follow_symlinks=False)
                             and _PYTEST_OF_RE.fullmatch(entry.name)
                         ):
-                            scan_error = f"unrecognized entry {entry.path}"
+                            mutation_error = f"unrecognized entry {entry.path}"
                             break
                         entry_stat = entry.stat(follow_symlinks=False)
                         inner_fd = os.open(
@@ -193,76 +198,88 @@ def release_session_temproot() -> bool:
                             entry_stat.st_dev,
                             entry_stat.st_ino,
                         ):
-                            scan_error = f"intermediate replaced: {entry.path}"
+                            mutation_error = f"intermediate replaced: {entry.path}"
                             break
+                        intermediate_identity = (
+                            inner_stat.st_dev,
+                            inner_stat.st_ino,
+                        )
                         with os.scandir(inner_fd) as inner:
                             for sub in inner:
                                 if sub.name == "pytest-current" and sub.is_symlink():
-                                    symlinks.append((sub.name, inner_fd))
+                                    sub_stat = os.lstat(sub.name, dir_fd=inner_fd)
+                                    symlinks.append(
+                                        (
+                                            sub.name,
+                                            inner_fd,
+                                            sub_stat.st_dev,
+                                            sub_stat.st_ino,
+                                        )
+                                    )
                                     continue
                                 if sub.is_dir(follow_symlinks=False) and _NUMBERED_RE.fullmatch(
                                     sub.name
                                 ):
-                                    scan_error = (
+                                    mutation_error = (
                                         "retained numbered debug residue of a "
                                         "failing or interrupted session"
                                     )
                                     break
-                                scan_error = f"unrecognized entry {sub.path}"
+                                mutation_error = f"unrecognized entry {sub.path}"
                                 break
                             else:
                                 # Intermediate held only the pytest-current
                                 # symlink (collected above) or nothing: safe
                                 # to rmdir via the wrapper descriptor.
-                                empty_dirs.append((entry.name, wrapper_fd))
-                        if scan_error:
+                                empty_dirs.append((entry.name, wrapper_fd) + intermediate_identity)
+                        if mutation_error:
                             break
+            # ---- Phase 2: mutations, each re-verified immediately before ----
+            if mutation_error is None:
+                for name, parent_fd, dev, ino in symlinks:
+                    link_stat = os.lstat(name, dir_fd=parent_fd)
+                    if not stat.S_ISLNK(link_stat.st_mode):
+                        mutation_error = f"recognized symlink replaced by a regular entry: {name}"
+                        break
+                    if (link_stat.st_dev, link_stat.st_ino) != (dev, ino):
+                        mutation_error = f"symlink substituted before removal: {name}"
+                        break
+                    os.unlink(name, dir_fd=parent_fd)
+            if mutation_error is None:
+                for name, wrapper_fd, dev, ino in empty_dirs:
+                    current_stat = os.lstat(name, dir_fd=wrapper_fd)
+                    if not stat.S_ISDIR(current_stat.st_mode):
+                        mutation_error = f"intermediate substituted before removal: {name}"
+                        break
+                    if (current_stat.st_dev, current_stat.st_ino) != (dev, ino):
+                        mutation_error = f"intermediate substituted before removal: {name}"
+                        break
+                    os.rmdir(name, dir_fd=wrapper_fd)
+            if mutation_error is None:
+                # Final wrapper removal: anchored via the parent descriptor
+                # using the wrapper's BASENAME (POSIX ignores dir_fd for
+                # absolute paths).
+                base_fd = os.open(
+                    Path(tempfile.gettempdir()),
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                )
+                open_fds.append(base_fd)
+                final_stat = os.lstat(wrapper.name, dir_fd=base_fd)
+                if (
+                    not stat.S_ISDIR(final_stat.st_mode)
+                    or (final_stat.st_dev, final_stat.st_ino) != identity
+                ):
+                    mutation_error = f"wrapper substituted before final removal: {wrapper}"
+                else:
+                    os.rmdir(wrapper.name, dir_fd=base_fd)
     except OSError as error:
-        scan_error = f"inspection failed: {error!r}"
-
-    if scan_error is not None:
-        for fd in open_fds:
-            os.close(fd)
-        return _retain(scan_error)
-
-    # ---- Phase 2: mutations, each re-verified immediately before ----
-    mutation_error: str | None = None
-    try:
-        for name, parent_fd in symlinks:
-            link_stat = os.lstat(name, dir_fd=parent_fd)
-            if not stat.S_ISLNK(link_stat.st_mode):
-                mutation_error = f"recognized symlink replaced by a regular entry: {name}"
-                break
-            os.unlink(name, dir_fd=parent_fd)
-        if mutation_error is None:
-            for name, parent_fd in empty_dirs:
-                current_stat = os.lstat(name, dir_fd=parent_fd)
-                if not stat.S_ISDIR(current_stat.st_mode):
-                    mutation_error = f"intermediate substituted before removal: {name}"
-                    break
-                os.rmdir(name, dir_fd=parent_fd)
-        if mutation_error is None:
-            # Final wrapper removal: anchored via the parent descriptor
-            # using the wrapper's BASENAME (POSIX ignores dir_fd for
-            # absolute paths).
-            base_fd = os.open(
-                Path(tempfile.gettempdir()),
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-            )
-            open_fds.append(base_fd)
-            final_stat = os.lstat(wrapper.name, dir_fd=base_fd)
-            if (
-                not stat.S_ISDIR(final_stat.st_mode)
-                or (final_stat.st_dev, final_stat.st_ino) != identity
-            ):
-                mutation_error = f"wrapper substituted before final removal: {wrapper}"
-            else:
-                os.rmdir(wrapper.name, dir_fd=base_fd)
-    except OSError as error:
-        mutation_error = f"removal failed: {error!r}"
+        mutation_error = f"lifecycle failed: {error!r}"
     finally:
         for fd in open_fds:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass  # best-effort close; never skip remaining descriptors
 
     if mutation_error is not None:
         return _retain(mutation_error)
