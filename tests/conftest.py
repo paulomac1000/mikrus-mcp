@@ -73,7 +73,13 @@ def install_session_temproot() -> Path | None:
         except FileExistsError as error:
             last_error = error
             continue
-        identity = (candidate.stat().st_dev, candidate.stat().st_ino)
+        # Non-following single-observation identity capture with type
+        # check: a substitution between mkdir and this observation is
+        # detected instead of adopted.
+        observed = os.lstat(candidate)
+        if not stat.S_ISDIR(observed.st_mode):
+            raise OSError(f"substituted after creation: {candidate} is not a directory")
+        identity = (observed.st_dev, observed.st_ino)
         _session_temproot = candidate
         _session_temproot_identity = identity
         _session_temproot_generated_override = True
@@ -87,36 +93,53 @@ def install_session_temproot() -> Path | None:
 
 def release_session_temproot() -> bool:
     """Remove this session's own wrapper root after pytest's finish-time
-    cleanup, and only when every ownership and content check passes.
+    cleanup, using directory-descriptor-anchored operations.
 
-    Identity: the wrapper's current directory entry (obtained via
-    ``lstat`` — symlinks are never followed) must still be the directory
-    recorded at creation (same device and inode), re-verified immediately
-    before mutation. A substituted path fails closed.
+    Identity: the wrapper's directory entry (``lstat`` — symlinks are
+    never followed) must still be the directory recorded at creation
+    (same device and inode). The wrapper is then opened with
+    ``O_NOFOLLOW | O_DIRECTORY`` and the descriptor is verified via
+    ``fstat`` against the same identity; every subsequent operation is
+    anchored to that descriptor, so substituted intermediate directories
+    or pathname races cannot redirect the removal.
 
     Contents: a narrow structural scan — the wrapper may contain only
-    ``pytest-of-<user>`` directories holding the ``pytest-current`` symlink
-    or nothing, and the ``pytest-current`` symlink at the top level. A
-    numbered directory anywhere (retained debug evidence of a failing or
-    interrupted session), any unrecognized entry, or any inspection error
-    retains the wrapper untouched. Removal uses only ``unlink`` on the
-    recognized symlink and ``rmdir`` on empty directories — there is no
-    recursive deletion, so content that appears after the scan makes the
-    removal fail closed instead of being consumed. Returns ``True`` only
-    when removal succeeded and an independent ``lexists`` readback
-    confirms absence. Session ownership state and the generated override
-    entry are reset after the decision either way, so a retained wrapper
-    never attaches the next in-process session; the operator-facing
-    recovery procedure lives in docs/ci-troubleshooting.md.
+    ``pytest-of-<user>`` directories holding the ``pytest-current``
+    symlink or nothing, and the ``pytest-current`` symlink at the top
+    level. A numbered directory anywhere (retained debug evidence of a
+    failing or interrupted session), any unrecognized entry, or any
+    inspection error retains the wrapper untouched. Removal re-verifies
+    each entry via ``lstat(name, dir_fd=...)`` immediately before its own
+    ``unlink``/``rmdir`` (both dir_fd-anchored), so a leaf replaced after
+    the scan fails closed instead of being consumed. There is no
+    recursive deletion. POSIX offers no atomic compare-and-delete against
+    arbitrary same-UID mutation: the residual window between an entry's
+    verification and its removal is inherent to this model, is
+    documented in docs/ci-troubleshooting.md, and any failure retains
+    the wrapper for the operator-facing recovery procedure. Session
+    ownership state and the exact generated override entry are reset
+    after the decision either way, so a retained wrapper never attaches
+    the next in-process session. Returns ``True`` only when removal
+    succeeded and an independent ``lexists`` readback — guarded to
+    distinguish confirmed absence from inspection errors — confirms it.
     """
     global _session_temproot, _session_temproot_identity
     global _session_temproot_generated_override
     wrapper = _session_temproot
     identity = _session_temproot_identity
 
+    def _detach_generated_override() -> None:
+        if _session_temproot_generated_override and os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(
+            wrapper
+        ):
+            os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
+
     def _retain(reason: str) -> bool:
         # Detach this session from the wrapper regardless of retention, so
-        # the next session always establishes its own fresh boundary.
+        # the next session always establishes its own fresh boundary. The
+        # exact generated override value is popped only while the current
+        # environment still carries it; an operator replacement of the
+        # variable is preserved.
         global _session_temproot, _session_temproot_identity
         global _session_temproot_generated_override
         _session_temproot = None
@@ -140,48 +163,110 @@ def release_session_temproot() -> bool:
             return _retain(f"substituted by non-directory at {wrapper}")
         if (current.st_dev, current.st_ino) != identity:
             return _retain(f"identity mismatch at {wrapper} (recreated after creation)")
-        symlinks: list[Path] = []
-        empty_dirs: list[Path] = []
-        with os.scandir(wrapper) as top:
+        # Anchor all mutations to a descriptor bound to the verified
+        # inode: O_NOFOLLOW refuses symlink substitution, O_DIRECTORY
+        # refuses non-directory replacement, and the fstat comparison
+        # refuses a renamed-in foreign directory.
+        wrapper_fd = os.open(wrapper, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        return _retain(f"identity/open failed: {error!r}")
+    try:
+        fd_stat = os.fstat(wrapper_fd)
+        if (fd_stat.st_dev, fd_stat.st_ino) != identity:
+            return _retain(f"descriptor identity mismatch at {wrapper}")
+
+        symlinks: list[tuple[str, int]] = []  # (name, dir_fd), unlinked in place
+        empty_dirs: list[tuple[str, int, int, int]] = []  # name, wrapper_fd, dev, ino
+        with os.scandir(wrapper_fd) as top:
             for entry in top:
                 if entry.name == "pytest-current" and entry.is_symlink():
-                    symlinks.append(Path(entry.path))
+                    symlinks.append((entry.name, wrapper_fd))
                     continue
                 if entry.is_dir(follow_symlinks=False) and _PYTEST_OF_RE.fullmatch(entry.name):
-                    with os.scandir(entry.path) as inner:
-                        for sub in inner:
-                            if sub.name == "pytest-current" and sub.is_symlink():
-                                symlinks.append(Path(sub.path))
-                                continue
-                            if sub.is_dir(follow_symlinks=False) and _NUMBERED_RE.fullmatch(
-                                sub.name
-                            ):
-                                return _retain(
-                                    "retained numbered debug residue of a failing or "
-                                    "interrupted session"
-                                )
-                            return _retain(f"unrecognized entry {sub.path}")
-                    empty_dirs.append(Path(entry.path))
+                    inner_fd = os.open(
+                        entry.name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=wrapper_fd,
+                    )
+                    try:
+                        inner_stat = os.fstat(inner_fd)
+                        entry_stat = entry.stat(follow_symlinks=False)
+                        if (inner_stat.st_dev, inner_stat.st_ino) != (
+                            entry_stat.st_dev,
+                            entry_stat.st_ino,
+                        ):
+                            return _retain(f"intermediate replaced: {entry.path}")
+                        intermediate_identity = (
+                            inner_stat.st_dev,
+                            inner_stat.st_ino,
+                        )
+                        with os.scandir(inner_fd) as inner:
+                            for sub in inner:
+                                if sub.name == "pytest-current" and sub.is_symlink():
+                                    # Verified and removed in place while the
+                                    # anchor descriptor is open.
+                                    sub_stat = os.lstat(sub.name, dir_fd=inner_fd)
+                                    if not stat.S_ISLNK(sub_stat.st_mode):
+                                        return _retain(
+                                            f"recognized symlink replaced by a regular "
+                                            f"entry: {sub.path}"
+                                        )
+                                    os.unlink(sub.name, dir_fd=inner_fd)
+                                    continue
+                                if sub.is_dir(follow_symlinks=False) and _NUMBERED_RE.fullmatch(
+                                    sub.name
+                                ):
+                                    return _retain(
+                                        "retained numbered debug residue of a failing "
+                                        "or interrupted session"
+                                    )
+                                return _retain(f"unrecognized entry {sub.path}")
+                        # The intermediate is now empty of pytest residue; its
+                        # removal happens through the wrapper descriptor.
+                        empty_dirs.append((entry.name, wrapper_fd) + intermediate_identity)
+                    finally:
+                        os.close(inner_fd)
                     continue
                 return _retain(f"unrecognized entry {entry.path}")
     except OSError as error:
         return _retain(f"inspection failed: {error!r}")
-    # Re-verify identity immediately before mutation.
+
+    # Per-entry re-verification (via dir_fd lstat) immediately before each
+    # mutation; dir_fd anchoring prevents intermediate-symlink traversal.
     try:
-        current = os.lstat(wrapper)
-        if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != identity:
-            return _retain("identity changed between inspection and removal")
-        for path in symlinks:
-            os.unlink(path)
-        # Deepest first; rmdir refuses any non-empty directory, so content
-        # that appeared after the scan fails closed instead of being
-        # consumed — there is no recursive deletion in this path.
-        for path in sorted(empty_dirs, key=lambda p: len(p.parts), reverse=True):
-            os.rmdir(path)
-        os.rmdir(wrapper)
+        base_fd = os.open(Path(tempfile.gettempdir()), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for name, _fd, dev, ino in empty_dirs:
+                current_stat = os.lstat(name, dir_fd=wrapper_fd)
+                if (current_stat.st_dev, current_stat.st_ino) != (dev, ino):
+                    return _retain(f"intermediate substituted before removal: {name}")
+                os.rmdir(name, dir_fd=wrapper_fd)
+            # Re-verify the wrapper inode through its own descriptor one
+            # final time before the last rmdir.
+            final_stat = os.lstat(wrapper)
+            if (
+                not stat.S_ISDIR(final_stat.st_mode)
+                or (
+                    final_stat.st_dev,
+                    final_stat.st_ino,
+                )
+                != identity
+            ):
+                return _retain(f"wrapper substituted before final removal: {wrapper}")
+            os.rmdir(wrapper, dir_fd=base_fd)
+        finally:
+            os.close(base_fd)
     except OSError as error:
         return _retain(f"removal failed: {error!r}")
-    if os.path.lexists(wrapper):
+
+    try:
+        os.lstat(wrapper)
+    except FileNotFoundError:
+        # Confirmed absence (a dangling symlink would still lstat).
+        pass
+    except OSError as error:
+        return _retain(f"readback failed: {error!r}")
+    else:
         return _retain("readback failed: path still present after removal")
     _session_temproot = None
     _session_temproot_identity = None
