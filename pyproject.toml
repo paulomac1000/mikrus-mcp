@@ -20,10 +20,10 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    "mcp==2.3.0",
-    "httpx==0.28.1",
-    "asyncssh==2.24.1",
-    "uvicorn==0.54.0",
+    "mcp==2.4.0",
+    "httpx==0.29.0",
+    "asyncssh==2.25.0",
+    "uvicorn==0.58.0",
 ]
 
 [project.urls]
@@ -35,13 +35,13 @@ dev = [
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
-    "ruff==0.17.6",
-    "mypy==2.4.1",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
     "bandit==1.9.4",
     "pip-audit==2.10.1",
     "build==1.6.1",
-    "PyYAML==6.0.4",
-    "types-PyYAML==6.0.12.20261122",
+    "PyYAML==6.0.5",
+    "types-PyYAML==6.0.12.20261220",
 ]
 
 [project.scripts]
