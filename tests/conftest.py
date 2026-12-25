@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -27,8 +28,10 @@ MIN_FREE_INODES = 262_144
 # cleanup classifies directories only by prefix, numbering and lock expiry,
 # so a green mikrus-mcp session could prune directories created by any other
 # same-UID consumer. Every session therefore runs inside a repo-namespaced
-# wrapper root created by (and owned by) that exact session. Recovery may
-# only ever reclaim these exactly named wrappers, never the shared root.
+# wrapper root created by (and owned by) that exact session. Ownership is
+# bound to the directory's filesystem identity (device + inode) captured at
+# creation, not to its pathname. Recovery may only ever reclaim these
+# exactly identified wrappers, never the shared root.
 SESSION_TEMPROOT_PREFIX = "mikrus-mcp-pytest-"
 
 # pytest-owned structures inside our wrapper: the per-user intermediate
@@ -37,83 +40,116 @@ _PYTEST_OF_RE = re.compile(r"pytest-of-.+")
 _NUMBERED_RE = re.compile(r"pytest-\d+")
 
 _session_temproot: Path | None = None
-_session_temproot_created = False
+_session_temproot_identity: tuple[int, int] | None = None
+_session_temproot_generated_override = False
 
 
 def install_session_temproot() -> Path | None:
     """Create this session's owned temporary root and point pytest's
     ``PYTEST_DEBUG_TEMPROOT`` at it.
 
-    Skipped when an explicit override already exists (a user-provided
-    ``PYTEST_DEBUG_TEMPROOT`` is respected untouched) — an explicit
-    ``--basetemp`` bypasses the temproot entirely and is handled by the
-    admission gate instead. Ownership is established at creation by this
-    exact process; the wrapper is removed at session finish only while it
-    holds no retained numbered directories (see
-    :func:`release_session_temproot`).
+    Returns ``None`` — without creating anything — when a temporary-root
+    override is already present (an operator- or parent-provided
+    ``PYTEST_DEBUG_TEMPROOT`` is respected untouched; the explicit
+    ``--basetemp`` path bypasses the temproot entirely and is handled by
+    the admission gate instead). Raises ``OSError`` when the owned root
+    cannot be established: the caller must refuse to run unisolated.
+    Ownership is bound at creation to the directory's filesystem identity
+    (device + inode), not to its pathname.
     """
-    global _session_temproot, _session_temproot_created
+    global _session_temproot, _session_temproot_identity
+    global _session_temproot_generated_override
     if _session_temproot is not None or os.environ.get("PYTEST_DEBUG_TEMPROOT"):
         return None
     base = Path(tempfile.gettempdir())
     stamp = int(time.time())
-    wrapper: Path | None = None
+    last_error: OSError | None = None
     for attempt in range(8):
-        # Short suffix keeps the documented identity readable; collisions
-        # (same pid within the same second — possible for fast nested
-        # sessions) shift the epoch forward instead of adopting anything.
+        # Atomic creation: mkdir fails on any race instead of adopting a
+        # pre-existing path. A same-pid same-second collision (fast nested
+        # sessions) shifts the epoch forward.
         candidate = base / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{stamp + attempt}"
-        if candidate.exists() or candidate.is_symlink():
+        try:
+            candidate.mkdir(mode=0o700)
+        except FileExistsError as error:
+            last_error = error
             continue
-        wrapper = candidate
-        break
-    if wrapper is None:
-        return None
-    wrapper.mkdir(mode=0o700)
-    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(wrapper)
-    _session_temproot = wrapper
-    _session_temproot_created = True
-    return wrapper
+        identity = (candidate.stat().st_dev, candidate.stat().st_ino)
+        _session_temproot = candidate
+        _session_temproot_identity = identity
+        _session_temproot_generated_override = True
+        os.environ["PYTEST_DEBUG_TEMPROOT"] = str(candidate)
+        return candidate
+    raise OSError(
+        f"cannot establish owned session temporary root under {base} "
+        f"(all candidate names occupied: {last_error})"
+    )
 
 
 def release_session_temproot() -> bool:
     """Remove this session's own wrapper root after pytest's finish-time
-    cleanup, and only while its contents are exactly what this session's
-    pytest lifecycle may have produced: the ``pytest-of-<user>`` structure
-    pytest itself created under our temproot (empty of retained residue),
-    the ``pytest-current`` symlink, or nothing. A retained numbered
-    directory (debug residue of a failing or interrupted session) keeps
-    the wrapper. Any unrecognized entry, a substituted symlink path, or an
-    unreadable wrapper refuses the cleanup fail-closed — nothing is
-    mutated in those cases. Returns ``True`` when the wrapper was removed
-    (re-verified via ``exists`` readback)."""
-    global _session_temproot_created
+    cleanup, and only when every ownership and content check passes.
+
+    Identity: the wrapper's current directory entry (obtained via
+    ``lstat`` — symlinks are never followed) must still be the directory
+    recorded at creation (same device and inode). A substituted path —
+    whether a symlink or a recreated ordinary directory — fails closed.
+
+    Contents: only the structure pytest itself produces under our temproot
+    is removable — ``pytest-of-<user>`` directories that no longer contain
+    numbered residue, and the ``pytest-current`` symlink. A numbered
+    directory anywhere (retained debug evidence of a failing or
+    interrupted session), any unrecognized entry at any inspected level,
+    or any inspection error keeps the wrapper untouched. Returns ``True``
+    only when removal succeeded and an independent ``lexists`` readback
+    confirms absence.
+    """
+    global _session_temproot, _session_temproot_identity
+    global _session_temproot_generated_override
     wrapper = _session_temproot
-    if wrapper is None or not _session_temproot_created:
+    identity = _session_temproot_identity
+    if wrapper is None or identity is None:
         return False
     try:
-        for entry in wrapper.iterdir():
-            if entry.name == "pytest-current" and entry.is_symlink():
-                continue
-            if entry.is_dir() and _PYTEST_OF_RE.fullmatch(entry.name):
-                for _root, dirs, files in os.walk(entry, followlinks=False):
-                    if any(_NUMBERED_RE.fullmatch(d) for d in dirs):
-                        return False  # retained debug residue: keep wrapper
-                    unknown = [
-                        f for f in files if not _NUMBERED_RE.fullmatch(f) and not f.startswith(".")
-                    ]
-                    if unknown:
-                        return False  # unrecognized content: fail closed
-                continue
-            return False  # unknown-owned entry: refuse, mutate nothing
-    except OSError:
+        current = os.lstat(wrapper)
+        if not stat.S_ISDIR(current.st_mode):
+            return False  # substituted by a symlink: never follow
+        if (current.st_dev, current.st_ino) != identity:
+            return False  # substituted by a recreated directory
+        with os.scandir(wrapper) as top:
+            for entry in top:
+                if entry.name == "pytest-current" and entry.is_symlink(follow_symlinks=False):
+                    continue
+                if entry.is_dir(follow_symlinks=False) and _PYTEST_OF_RE.fullmatch(entry.name):
+                    with os.scandir(entry.path) as inner:
+                        for sub in inner:
+                            if sub.is_dir(follow_symlinks=False) and _NUMBERED_RE.fullmatch(
+                                sub.name
+                            ):
+                                return False  # retained debug residue
+                            return False  # unrecognized inside pytest-of-*
+                    continue
+                return False  # unknown-owned entry: refuse, mutate nothing
+        # Re-verify identity immediately before mutation.
+        current = os.lstat(wrapper)
+        if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != identity:
+            return False
+        shutil.rmtree(wrapper)
+    except OSError as error:
+        print(
+            f"mikrus-mcp session temproot cleanup failed for {wrapper}: {error!r}; "
+            "the owned wrapper is retained for recovery per docs/ci-troubleshooting.md",
+            file=sys.stderr,
+        )
         return False
-    if wrapper.is_symlink() or not wrapper.is_dir():
-        # Identity mismatch: never follow a substituted path.
-        return False
-    shutil.rmtree(wrapper, ignore_errors=True)
-    _session_temproot_created = False
-    return not wrapper.exists()
+    _session_temproot = None
+    _session_temproot_identity = None
+    if _session_temproot_generated_override:
+        # Only the override this session generated is removed; an
+        # operator-provided value was never touched.
+        os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
+        _session_temproot_generated_override = False
+    return not os.path.lexists(wrapper)
 
 
 @pytest.fixture
@@ -219,15 +255,35 @@ def pytest_configure(config: pytest.Config) -> None:
     refusal = _admission_refusal(config)
     if refusal is not None:
         pytest.exit(refusal, returncode=4)
+    if getattr(config.option, "basetemp", None):
+        # An operator-chosen explicit destination bypasses the temproot
+        # entirely; no owned wrapper is needed (and none is created —
+        # creating one on an unrelated filesystem would be a side effect).
+        return
     # Admission passed: establish the owned temporary boundary before any
-    # fixture can materialize pytest's shared per-user root.
-    install_session_temproot()
+    # fixture can materialize pytest's shared per-user root. Failure to
+    # establish it must refuse the run rather than continue unisolated.
+    try:
+        wrapper = install_session_temproot()
+    except OSError as error:
+        pytest.exit(
+            "ENVIRONMENT-ADMISSION: cannot establish the owned session "
+            f"temporary root ({error}); refusing to run without the "
+            "isolation boundary. This is an environment precondition "
+            "failure, not a product test failure.",
+            returncode=4,
+        )
+    if wrapper is None:
+        # An override was already present and is respected untouched.
+        return
 
 
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     # trylast: runs after the tmpdir plugin's sessionfinish, which (on a
     # green session) already removed the numbered basetemp. The wrapper is
-    # then empty of pytest-* entries and provably ours, so it is removed;
-    # retained debug residue of a failing/interrupted session keeps it.
+    # then free of retained residue and provably ours (identity-checked),
+    # so it is removed; retained debug residue of a failing/interrupted
+    # session keeps it. Release failures emit a diagnostic instead of
+    # discarding the ownership state silently.
     release_session_temproot()
