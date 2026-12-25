@@ -172,7 +172,21 @@ issue #56:
    advances retention or it is removed manually. Cleanup does not rely on
    `finally` blocks, so crashes never make retention worse than the default
    policy. Fixture corpus sizes and all assertions are unchanged.
-2. A session-start admission gate (`tests/conftest.py`) refuses to start the
+2. Owned-session isolation (`tests/conftest.py`): pytest's shared
+   per-user root is not a project ownership boundary — its cleanup
+   classifies directories only by prefix, numbering and lock expiry, so a
+   green session could prune another same-UID consumer's directories.
+   Every session therefore installs a repo-namespaced wrapper root
+   `mikrus-mcp-pytest-<pid>-<epoch>` (created by, and owned by, that exact
+   session) as its `PYTEST_DEBUG_TEMPROOT`, unless an override or explicit
+   `--basetemp` is in play. The wrapper is removed at session finish only
+   when it holds no retained numbered directories and nothing unrecognized
+   (unknown content, substituted symlinks and retained debug residue fail
+   the cleanup closed). Explicit `--basetemp` destinations chosen by an
+   operator follow pytest's own semantics — pytest removes a pre-existing
+   destination at session start, so always point `--basetemp` at a fresh
+   path you created.
+3. A session-start admission gate (`tests/conftest.py`) refuses to start the
    suite (exit code 4, message prefixed `ENVIRONMENT-ADMISSION:`) when the
    effective temporary filesystem — an explicit `--basetemp` destination if
    given, otherwise the default temporary root — has fewer than 262,144
@@ -185,18 +199,67 @@ issue #56:
    fail-closed. The gate is an admission-time observation, not a
    reservation: concurrent consumers can still exhaust the filesystem
    mid-run.
-3. Regression tests (`tests/unit/test_test_resources.py`) pin the policy,
-   the threshold constant, and the gate's lifecycle integration (refusal
-   exit code, explicit-basetemp precedence, collect-only bypass,
-   fail-closed error handling) with deterministic fault injection — the
-   shared host is never driven to real ENOSPC.
+4. Regression tests (`tests/unit/test_test_resources.py` and
+   `tests/unit/test_temproot_isolation.py`) pin the policy, the threshold
+   constant, the gate's lifecycle integration (refusal exit code,
+   explicit-basetemp precedence, collect-only bypass, fail-closed error
+   handling), and the owned-session boundary — same-UID foreign numbered
+   directories, foreign garbage, unknown-owned content, symlink
+   substitution and active foreign wrappers are never mutated — with
+   deterministic fault injection; the shared host is never driven to real
+   ENOSPC.
 
-**Recovery.** When admission refuses, release retained pytest temporary
-directories that you own: verify no pytest process is running
-(quiescence), confirm ownership (`ls -ld /tmp/pytest-of-$(id -un)`, uid
-match), then `rm -rf /tmp/pytest-of-$(id -un)`. Never delete other users'
-or other consumers' directories on a shared host; pytest's own retention
-machinery refuses active sessions (live lock files) and non-owned roots.
+**Recovery.** When admission refuses, the refusal message names the exact
+temporary filesystem that was probed — recover space **there**, not on
+`/tmp` by assumption (an explicit `--basetemp` destination or a
+`PYTEST_DEBUG_TEMPROOT` override may live on a different filesystem).
+Ownership is established per resource, not per user: the shared
+`pytest-of-<user>` root is used by every pytest consumer of that user on
+the host, so UID match, directory age, absence of running processes, or
+having created the root earlier never prove that the numbered directories
+inside it belong to this repository.
+
+Every mikrus-mcp session instead isolates its pytest lifecycle inside a
+repo-namespaced wrapper root that the session itself creates:
+
+```text
+<temporary-root>/mikrus-mcp-pytest-<pid>-<epoch>/
+```
+
+The session removes its own wrapper at finish (only while it holds no
+retained `pytest-*` directories and contains nothing it did not create —
+pytest's own `pytest-current` symlink inside `pytest-of-<user>` is
+recognized and removed with the wrapper). Reclaim residue ONLY by this
+procedure:
+
+1. Read the probed filesystem from the `ENVIRONMENT-ADMISSION:` message.
+   Recovery applies to THAT filesystem (the temproot actually used) — an
+   operator-provided `PYTEST_DEBUG_TEMPROOT` override or an explicit
+   `--basetemp` destination is NOT repository-owned merely because this
+   repository used it; reclaim directories inside such overrides only if
+   you created them for this repository's sessions.
+2. List `mikrus-mcp-pytest-<pid>-<epoch>` directories directly under that
+   filesystem's temporary root — these are the only candidates; ignore the
+   shared `pytest-of-<user>` root entirely.
+3. Verify per candidate, immediately before removal: the embedded `<pid>`
+   is not a running process AND has no surviving child process still using
+   the directory (check child pids / open files, not just the pid alone);
+   the path is owned by your UID; it is not a symlink (use `ls -ld`, not
+   `ls -l`); and its contents are structurally pytest-produced — only
+   `pytest-of-<user>` directories, numbered `pytest-<N>` directories,
+   `pytest-current` symlinks, and pytest's own test-artifact entries inside
+   numbered directories. Unknown entries mean unknown ownership: do not
+   remove that wrapper.
+4. Remove exactly the verified wrapper directories (a plain
+   `rm -rf <one verified wrapper>` is acceptable at this point BECAUSE the
+   structural verification passed for that exact path), then independently
+   re-read the directory listing to confirm removal.
+
+Never delete the whole `pytest-of-<user>` root, any `pytest-<N>` numbered
+directory inside it, or any directory whose ownership you cannot attribute
+to this repository's own sessions. A wrapper whose retained numbered
+directories belong to a failing session you still need to debug is
+retained evidence — keep it until its diagnostics are no longer needed.
 
 **Durable options.** A larger tmpfs inode budget
 (`mount -o remount,size=...,nr_inodes=...`) for CI hosts, or a dedicated
