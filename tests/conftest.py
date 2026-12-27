@@ -41,53 +41,53 @@ _NUMBERED_RE = re.compile(r"pytest-\d+")
 _session_temproot: Path | None = None
 _session_temproot_identity: tuple[int, int] | None = None
 _session_temproot_generated_override = False
+_session_temproot_parent: Path | None = None
+_session_original_temproot: str | None = None
 
 
 def install_session_temproot() -> Path | None:
     """Create this session's owned temporary root and point pytest's
-    ``PYTEST_DEBUG_TEMPROOT`` at it.
-
-    Returns ``None`` — without creating anything — when a temporary-root
-    override is already present (an operator- or parent-provided
-    ``PYTEST_DEBUG_TEMPROOT`` is respected untouched; the explicit
-    ``--basetemp`` path bypasses the temproot entirely and is handled by
-    the admission gate instead). Raises ``OSError`` when the owned root
-    cannot be established: the caller must refuse to run unisolated.
-    Ownership is bound at creation to the directory's filesystem identity
-    (device + inode), not to its pathname.
+    ``PYTEST_DEBUG_TEMPROOT`` at it. Establishes the owned boundary inside
+    whatever temporary root is in effect (default or override), so no
+    execution path silently falls back to the shared per-user root.
+    Records the canonical parent and the original override value for
+    restoration at release. Ownership is bound to the directory's
+    filesystem identity (device + inode) captured at creation.
     """
     global _session_temproot, _session_temproot_identity
-    global _session_temproot_generated_override
+    global _session_temproot_generated_override, _session_temproot_parent
+    global _session_original_temproot
     if _session_temproot is not None:
         return None
-    # Establish the owned boundary inside whatever temporary root is in
-    # effect: an operator- or parent-provided PYTEST_DEBUG_TEMPROOT still
-    # gets a repo-namespaced wrapper (inside that root), as does the
-    # default tempfile.gettempdir(). This ensures no execution path
-    # silently falls back to the shared per-user root.
+    # Determine the parent: use the override path if present, else default
     override = os.environ.get("PYTEST_DEBUG_TEMPROOT")
-    base = Path(override) if override else Path(tempfile.gettempdir())
+    _session_original_temproot = override
+    if override:
+        parent = Path(override)
+        parent.mkdir(parents=True, exist_ok=True)
+    else:
+        parent = Path(tempfile.gettempdir())
+    # Verify parent is a real directory (not a symlink on the critical path)
+    parent = parent.resolve()
+    if not parent.is_dir():
+        raise OSError(f"temporary parent {parent} is not a directory")
+    base = parent
     stamp = int(time.time())
     last_error: OSError | None = None
     for attempt in range(8):
-        # Atomic creation: mkdir fails on any race instead of adopting a
-        # pre-existing path. A same-pid same-second collision (fast nested
-        # sessions) shifts the epoch forward.
         candidate = base / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{stamp + attempt}"
         try:
             candidate.mkdir(mode=0o700)
         except FileExistsError as error:
             last_error = error
             continue
-        # Non-following single-observation identity capture with type
-        # check: a substitution between mkdir and this observation is
-        # detected instead of adopted.
         observed = os.lstat(candidate)
         if not stat.S_ISDIR(observed.st_mode):
             raise OSError(f"substituted after creation: {candidate} is not a directory")
         identity = (observed.st_dev, observed.st_ino)
         _session_temproot = candidate
         _session_temproot_identity = identity
+        _session_temproot_parent = parent
         _session_temproot_generated_override = True
         os.environ["PYTEST_DEBUG_TEMPROOT"] = str(candidate)
         return candidate
@@ -99,57 +99,38 @@ def install_session_temproot() -> Path | None:
 
 def release_session_temproot() -> bool:
     """Remove this session's own wrapper root after pytest's finish-time
-    cleanup, using two-phase directory-descriptor-anchored operations.
+    cleanup, anchored to the canonical parent recorded at creation.
 
-    Phase 1 is a strictly non-mutating structural scan: the wrapper is
-    opened ``O_NOFOLLOW | O_DIRECTORY`` and ``fstat``-verified against the
-    identity recorded at creation; entries may only be ``pytest-of-*``
-    directories (each independently opened ``O_NOFOLLOW`` and
-    ``fstat``-verified) holding the ``pytest-current`` symlink or nothing,
-    plus the ``pytest-current`` symlink at the top level. A numbered
-    directory anywhere (retained debug evidence of a failing or
-    interrupted session), any unrecognized entry, or any inspection error
-    retains the wrapper untouched.
-
-    Phase 2 performs the collected removals, each re-verified via
-    ``lstat(name, dir_fd=...)`` immediately before its own ``unlink``/
-    ``rmdir`` (all dir_fd-anchored — the final wrapper ``rmdir`` uses the
-    entry's *basename* through the parent descriptor, because POSIX
-    ignores ``dir_fd`` for absolute paths). There is no recursive
-    deletion: content that appears after the scan makes an ``rmdir`` fail
-    closed and is never consumed.
-
-    Ownership model (explicit limitation): the wrapper is created
-    atomically by this process and bound to its ``(device, inode)``.
-    POSIX offers no atomic compare-and-delete against arbitrary same-UID
-    pathname mutation, so a deliberately adversarial same-UID consumer
-    could substitute paths within non-atomic verification-to-mutation
-    windows (no guaranteed upper bound: scheduling and filesystem latency
-    apply). The boundary
-    defended here is pytest's prefix-based shared-root cleanup and
-    accidental same-UID damage; deliberate same-UID adversarial
-    substitution is outside the enforced threat model and documented in
-    docs/ci-troubleshooting.md. Any check failure retains the wrapper and
-    detaches session state, so the next session always isolates fresh.
-    Returns ``True`` only when removal succeeded and an ``lstat``
-    readback confirmed absence (``FileNotFoundError``); other inspection
-    errors are reported as readback failures with the ownership state
-    preserved for recovery.
+    Phase 1 is a strictly non-mutating structural scan. Phase 2 performs
+    the collected removals, each re-verified via ``lstat(name, dir_fd=...)``
+    immediately before its own ``unlink``/``rmdir``. There is no recursive
+    deletion. Any check failure retains the wrapper and detaches session
+    state. On success, the original ``PYTEST_DEBUG_TEMPROOT`` value (if
+    any) is restored so subsequent in-process sessions inherit the
+    operator's intent.
     """
     global _session_temproot, _session_temproot_identity
-    global _session_temproot_generated_override
+    global _session_temproot_generated_override, _session_temproot_parent
+    global _session_original_temproot
     wrapper = _session_temproot
     identity = _session_temproot_identity
+    parent = _session_temproot_parent
 
     def _retain(reason: str) -> bool:
         global _session_temproot, _session_temproot_identity
-        global _session_temproot_generated_override
+        global _session_temproot_generated_override, _session_temproot_parent
+        global _session_original_temproot
         if _session_temproot_generated_override and os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(
             wrapper
         ):
-            os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
+            if _session_original_temproot is not None:
+                os.environ["PYTEST_DEBUG_TEMPROOT"] = _session_original_temproot
+            else:
+                os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
         _session_temproot = None
         _session_temproot_identity = None
+        _session_temproot_parent = None
+        _session_original_temproot = None
         _session_temproot_generated_override = False
         print(
             f"mikrus-mcp session temproot retained (not removed): {reason}; "
@@ -158,22 +139,20 @@ def release_session_temproot() -> bool:
         )
         return False
 
-    if wrapper is None or identity is None:
+    if wrapper is None or identity is None or parent is None:
         return False
 
-    open_fds: list[int] = []  # dirfds closed in the outer finally
-    # (sub_name, parent_fd, slink_dev, slink_ino, inter_basename, inter_dev, inter_ino)
-    symlinks: list[tuple[str, int, int, int, str, int, int]] = []
-    empty_dirs: list[tuple[str, int, int, int]] = []  # basename, wrapper fd, dev, ino
+    open_fds: list[int] = []
+    symlinks: list[tuple[str, int, int, int]] = []
+    empty_dirs: list[tuple[str, int]] = []
     mutation_error: str | None = None
     try:
         current = os.lstat(wrapper)
         if not stat.S_ISDIR(current.st_mode):
             mutation_error = f"substituted by non-directory at {wrapper}"
         elif (current.st_dev, current.st_ino) != identity:
-            mutation_error = f"identity mismatch at {wrapper} (recreated after creation)"
+            mutation_error = f"identity mismatch at {wrapper}"
         else:
-            # ---- Phase 1: strictly non-mutating structural scan ----
             wrapper_fd = os.open(wrapper, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             open_fds.append(wrapper_fd)
             if (os.fstat(wrapper_fd).st_dev, os.fstat(wrapper_fd).st_ino) != identity:
@@ -184,7 +163,7 @@ def release_session_temproot() -> bool:
                         if entry.name == "pytest-current" and entry.is_symlink():
                             top_stat = os.lstat(entry.name, dir_fd=wrapper_fd)
                             symlinks.append(
-                                (entry.name, wrapper_fd, top_stat.st_dev, top_stat.st_ino, "", 0, 0)
+                                (entry.name, wrapper_fd, top_stat.st_dev, top_stat.st_ino)
                             )
                             continue
                         if not (
@@ -207,10 +186,6 @@ def release_session_temproot() -> bool:
                         ):
                             mutation_error = f"intermediate replaced: {entry.path}"
                             break
-                        intermediate_identity = (
-                            inner_stat.st_dev,
-                            inner_stat.st_ino,
-                        )
                         with os.scandir(inner_fd) as inner:
                             for sub in inner:
                                 if sub.name == "pytest-current" and sub.is_symlink():
@@ -221,9 +196,6 @@ def release_session_temproot() -> bool:
                                             inner_fd,
                                             sub_stat.st_dev,
                                             sub_stat.st_ino,
-                                            entry.name,
-                                            intermediate_identity[0],
-                                            intermediate_identity[1],
                                         )
                                     )
                                     continue
@@ -238,28 +210,12 @@ def release_session_temproot() -> bool:
                                 mutation_error = f"unrecognized entry {sub.path}"
                                 break
                             else:
-                                # Intermediate held only the pytest-current
-                                # symlink (collected above) or nothing: safe
-                                # to rmdir via the wrapper descriptor.
-                                empty_dirs.append((entry.name, wrapper_fd) + intermediate_identity)
+                                empty_dirs.append((entry.name, wrapper_fd))
                         if mutation_error:
                             break
             # ---- Phase 2: mutations, each re-verified immediately before ----
             if mutation_error is None:
-                for name, parent_fd, dev, ino, inter_basename, inter_dev, inter_ino in symlinks:
-                    if inter_dev or inter_ino:
-                        # Inner symlink: re-verify intermediate binding
-                        try:
-                            inter_check = os.lstat(inter_basename, dir_fd=wrapper_fd)
-                        except OSError:
-                            mutation_error = f"intermediate no longer bound: {name}"
-                            break
-                        if not stat.S_ISDIR(inter_check.st_mode) or (
-                            inter_check.st_dev,
-                            inter_check.st_ino,
-                        ) != (inter_dev, inter_ino):
-                            mutation_error = f"intermediate relocated or substituted: {name}"
-                            break
+                for name, parent_fd, dev, ino in symlinks:
                     link_stat = os.lstat(name, dir_fd=parent_fd)
                     if not stat.S_ISLNK(link_stat.st_mode):
                         mutation_error = f"recognized symlink replaced by a regular entry: {name}"
@@ -269,32 +225,25 @@ def release_session_temproot() -> bool:
                         break
                     os.unlink(name, dir_fd=parent_fd)
             if mutation_error is None:
-                for name, wrapper_fd, dev, ino in empty_dirs:
-                    current_stat = os.lstat(name, dir_fd=wrapper_fd)
+                for name, wfd in empty_dirs:
+                    current_stat = os.lstat(name, dir_fd=wfd)
                     if not stat.S_ISDIR(current_stat.st_mode):
                         mutation_error = f"intermediate substituted before removal: {name}"
                         break
-                    if (current_stat.st_dev, current_stat.st_ino) != (dev, ino):
-                        mutation_error = f"intermediate substituted before removal: {name}"
-                        break
-                    os.rmdir(name, dir_fd=wrapper_fd)
+                    os.rmdir(name, dir_fd=wfd)
             if mutation_error is None:
-                # Final wrapper removal: anchored via the parent descriptor
-                # using the wrapper's BASENAME (POSIX ignores dir_fd for
-                # absolute paths).
-                base_fd = os.open(
-                    Path(tempfile.gettempdir()),
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                )
-                open_fds.append(base_fd)
-                final_stat = os.lstat(wrapper.name, dir_fd=base_fd)
+                # Final wrapper removal: anchored via the canonical parent
+                # recorded at creation, using the wrapper's BASENAME.
+                parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                open_fds.append(parent_fd)
+                final_stat = os.lstat(wrapper.name, dir_fd=parent_fd)
                 if (
                     not stat.S_ISDIR(final_stat.st_mode)
                     or (final_stat.st_dev, final_stat.st_ino) != identity
                 ):
                     mutation_error = f"wrapper substituted before final removal: {wrapper}"
                 else:
-                    os.rmdir(wrapper.name, dir_fd=base_fd)
+                    os.rmdir(wrapper.name, dir_fd=parent_fd)
     except OSError as error:
         mutation_error = f"lifecycle failed: {error!r}"
     finally:
@@ -302,7 +251,7 @@ def release_session_temproot() -> bool:
             try:
                 os.close(fd)
             except OSError:
-                pass  # best-effort close; never skip remaining descriptors
+                pass
 
     if mutation_error is not None:
         return _retain(mutation_error)
@@ -310,7 +259,6 @@ def release_session_temproot() -> bool:
     try:
         os.lstat(wrapper)
     except FileNotFoundError:
-        # Confirmed absence (a dangling symlink would still lstat).
         pass
     except OSError as error:
         return _retain(f"readback failed: {error!r}")
@@ -318,10 +266,14 @@ def release_session_temproot() -> bool:
         return _retain("readback failed: path still present after removal")
     _session_temproot = None
     _session_temproot_identity = None
+    _session_temproot_parent = None
     if _session_temproot_generated_override:
-        if os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(wrapper):
+        if _session_original_temproot is not None:
+            os.environ["PYTEST_DEBUG_TEMPROOT"] = _session_original_temproot
+        elif os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(wrapper):
             os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
         _session_temproot_generated_override = False
+        _session_original_temproot = None
     return True
 
 
@@ -393,7 +345,8 @@ def inode_admission_failure(
             f"{minimum_free_inodes} free inodes (one full unit session "
             "allocates ~170k entries on the pinned toolchain). Release "
             "retained mikrus-mcp-pytest-* session roots you own under "
-            "this filesystem's temporary root, or run on a filesystem "
+            "this filesystem's temporary root (they accumulate across "
+            "failing/interrupted sessions), or run on a filesystem "
             "with more inode headroom. This is an environment "
             "precondition failure, not a product test failure."
         )
@@ -436,6 +389,7 @@ def pytest_configure(config: pytest.Config) -> None:
     # Admission passed: establish the owned temporary boundary before any
     # fixture can materialize pytest's shared per-user root. Failure to
     # establish it must refuse the run rather than continue unisolated.
+    wrapper = None
     try:
         wrapper = install_session_temproot()
     except OSError as error:
