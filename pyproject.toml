@@ -95,9 +95,12 @@ asyncio_mode = "auto"
 # (best-effort cleanup; observed as zero residue across consecutive green
 # runs); a failing session keeps its numbered directory as debug residue
 # (tmp_path_retention_count default 3).
-# The count is a pruning target, not an absolute bound: lock-protected and
-# interrupted-session directories can survive until a later non-green
-# session advances retention or they are removed manually — see
+# The count is a pruning target, not an absolute bound: each owned
+# wrapper is an independent retention unit. Wrapper-level retention from
+# failing/interrupted sessions is NOT pruned by subsequent green sessions —
+# it accumulates until the operator reclaims it via the recovery procedure
+# (see docs/ci-troubleshooting.md §5). The admission gate (conftest)
+# refuses to start when accumulated wrappers approach the inode floor —
 # docs/ci-troubleshooting.md section 5 for the disposition model and the
 # recovery procedure; the conftest admission gate refuses to start the
 # suite before the temporary filesystem runs out of inodes.

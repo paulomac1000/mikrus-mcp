@@ -58,9 +58,15 @@ def install_session_temproot() -> Path | None:
     """
     global _session_temproot, _session_temproot_identity
     global _session_temproot_generated_override
-    if _session_temproot is not None or os.environ.get("PYTEST_DEBUG_TEMPROOT"):
+    if _session_temproot is not None:
         return None
-    base = Path(tempfile.gettempdir())
+    # Establish the owned boundary inside whatever temporary root is in
+    # effect: an operator- or parent-provided PYTEST_DEBUG_TEMPROOT still
+    # gets a repo-namespaced wrapper (inside that root), as does the
+    # default tempfile.gettempdir(). This ensures no execution path
+    # silently falls back to the shared per-user root.
+    override = os.environ.get("PYTEST_DEBUG_TEMPROOT")
+    base = Path(override) if override else Path(tempfile.gettempdir())
     stamp = int(time.time())
     last_error: OSError | None = None
     for attempt in range(8):
