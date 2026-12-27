@@ -38,6 +38,14 @@ MIN_FREE_INODES = 262_144
 # refusal.
 MAX_SESSION_WRAPPERS = 4
 
+# Creation-clock injection point: tests may replace this with a controlled
+# sequence to prove collision retries RE-MEASURE the creation instant
+# instead of arithmetically incrementing a stale token.
+
+
+def _creation_clock() -> int:
+    return int(time.time() * 1000)
+
 # Issue #56 corrective round: pytest's shared per-user root
 # (``/tmp/pytest-of-<user>``) is NOT a project ownership boundary — its
 # cleanup classifies directories only by prefix, numbering and lock expiry,
@@ -91,10 +99,12 @@ def install_session_temproot() -> Path | None:
     # Millisecond creation token, RE-MEASURED on every collision retry:
     # the token always tracks the actual creation instant and collisions
     # never inflate it (uniqueness comes from time advancing while the
-    # 1 ms backoff lets the colliding name drain).
+    # 1 ms backoff lets the colliding name drain). The clock is a module
+    # global so deterministic tests can inject a controlled sequence and
+    # prove the retry re-measures rather than arithmetically incrementing.
     last_error: OSError | None = None
     for _attempt in range(8):
-        stamp = int(time.time() * 1000)
+        stamp = _creation_clock()
         candidate = base / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{stamp}"
         try:
             candidate.mkdir(mode=0o700)

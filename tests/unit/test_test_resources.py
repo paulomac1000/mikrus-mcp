@@ -578,15 +578,88 @@ def test_concurrent_admissions_cannot_exceed_budget(tmp_path: Path) -> None:
         shutil.rmtree(root, ignore_errors=True)
 
 
-def test_install_collision_retry_remeasures_token(tmp_path: Path) -> None:
-    """Deterministic collision-retry evidence: pre-creating the exact
-    first-candidate name forces the exclusive-mkdir collision; install
-    must succeed via a re-measured (non-inflated) token, never by
-    arithmetically advancing a stale timestamp."""
-    import time as _time
+def test_budget_blocks_next_admission_after_admitted_failure(
+    tmp_path: Path,
+) -> None:
+    """Deterministic dispatch-boundary proof for the budget contract:
+    after three retained wrappers and ONE admitted failing session
+    (committed total = 4), the NEXT admission must refuse fail-closed
+    (exit 4) and the committed total stays 4. A check-before-create
+    algorithm (count, then create) would admit here and commit a fifth
+    wrapper — this test rejects it deterministically, independent of
+    process timing."""
+    from conftest import MAX_SESSION_WRAPPERS, SESSION_TEMPROOT_PREFIX
 
+    root = tmp_path / "sequential-root"
+    root.mkdir()
+    for index in range(MAX_SESSION_WRAPPERS - 1):
+        (root / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
+
+    def run_failing_child(tag: str) -> subprocess.CompletedProcess[str]:
+        pidfile = tmp_path / f"child-{tag}.pid"
+        live_test = _write_live_probe(
+            f"test_iss56_seq_fail_{tag}.py",
+            _probe_body(pidfile, "    assert False, 'failing run'\n"),
+        )
+        try:
+            env = dict(os.environ)
+            env["PYTEST_DEBUG_TEMPROOT"] = str(root)
+            return subprocess.run(  # noqa: S603
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    str(live_test),
+                    "-p",
+                    "no:cacheprovider",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        finally:
+            live_test.unlink(missing_ok=True)
+
+    admitted = run_failing_child("admitted")
+    assert admitted.returncode == 1, admitted.stdout[-400:] + admitted.stderr[-200:]
+    committed = [
+        p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX) and p.is_dir()
+    ]
+    assert len(committed) == MAX_SESSION_WRAPPERS
+
+    blocked = run_failing_child("blocked")
+    assert blocked.returncode == 4, blocked.stdout[-400:] + blocked.stderr[-200:]
+    assert "ENVIRONMENT-ADMISSION" in blocked.stdout + blocked.stderr
+    assert "retention budget" in blocked.stdout + blocked.stderr
+    committed_after = [
+        p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX) and p.is_dir()
+    ]
+    assert len(committed_after) == MAX_SESSION_WRAPPERS, (
+        "refused session must not leave a wrapper behind"
+    )
+    # Fixture-owned root: everything inside was created by this test or
+    # its own children.
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def test_install_collision_retry_remeasures_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deterministic collision-retry evidence with a CONTROLLED clock
+    sequence [T, T, T+5]: the first two candidate tokens collide with the
+    pre-created wrapper, and the retry must succeed with EXACTLY the
+    newly measured value T+5. An arithmetic-inflation implementation
+    (T+1 after collision) would produce a different token and fail this
+    test; the uncontrolled real clock could also skip the collision
+    entirely, which this sequence excludes."""
     import conftest
 
+    first_token = 1_700_000_000_000
+    clock_sequence = iter([first_token, first_token, first_token + 5])
+    monkeypatch.setattr(conftest, "_creation_clock", lambda: next(clock_sequence))
     saved = (
         conftest._session_temproot,
         conftest._session_temproot_identity,
@@ -602,17 +675,17 @@ def test_install_collision_retry_remeasures_token(tmp_path: Path) -> None:
     conftest._session_original_temproot = None
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(tmp_path)
     wrapper = None
+    pre_created = tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{first_token}"
     try:
-        first_token = int(_time.time() * 1000)
-        pre_created = tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{first_token}"
         pre_created.mkdir()
         wrapper = install_session_temproot()
         assert wrapper is not None and wrapper.exists()
         assert wrapper != pre_created, "collision must not adopt the pre-created name"
-        # Token re-measured: a later (or same-ms fresh) stamp, never a
-        # small arithmetic offset off the stale first token.
         wrapper_token = int(wrapper.name[len(SESSION_TEMPROOT_PREFIX) :].split("-", 1)[1])
-        assert wrapper_token >= first_token
+        # EXACT equality: re-measurement yields T+5; arithmetic inflation
+        # after the FIRST collision would yield T+1 — both intermediate
+        # collisions used the frozen T, so inflation never escapes.
+        assert wrapper_token == first_token + 5
         assert release_session_temproot() is True
         assert not os.path.lexists(wrapper)
     finally:
@@ -625,6 +698,9 @@ def test_install_collision_retry_remeasures_token(tmp_path: Path) -> None:
         ) = saved
         os.environ.clear()
         os.environ.update(saved_env)
+        if wrapper is not None and os.path.lexists(wrapper):
+            shutil.rmtree(wrapper, ignore_errors=True)
+        shutil.rmtree(pre_created, ignore_errors=True)
         if wrapper is not None and os.path.lexists(wrapper):
             shutil.rmtree(wrapper, ignore_errors=True)
 
