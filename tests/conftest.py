@@ -88,13 +88,13 @@ def install_session_temproot() -> Path | None:
     if not parent.is_dir():
         raise OSError(f"temporary parent {parent} is not a directory")
     base = parent
-    # Millisecond creation token: each retry RE-MEASURES the clock, so
-    # the token always tracks the actual creation instant and collision
-    # retries never inflate the identity evidence (uniqueness comes from
-    # time advancing, not from an arithmetic offset).
+    # Millisecond creation token, RE-MEASURED on every collision retry:
+    # the token always tracks the actual creation instant and collisions
+    # never inflate it (uniqueness comes from time advancing while the
+    # 1 ms backoff lets the colliding name drain).
     last_error: OSError | None = None
-    for attempt in range(8):
-        stamp = int(time.time() * 1000) + attempt
+    for _attempt in range(8):
+        stamp = int(time.time() * 1000)
         candidate = base / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{stamp}"
         try:
             candidate.mkdir(mode=0o700)
@@ -442,88 +442,25 @@ def inode_admission_failure(
     return None
 
 
-def _read_proc_identity(pid: int) -> tuple[int, str] | None:
-    """Return ``(process_start_ms, state)`` for ``pid`` from immutable
-    kernel inputs, or ``None`` when boot identity is unobservable."""
-    stat_text = Path(f"/proc/{pid}/stat").read_text()
-    fields = stat_text.rsplit(") ", 1)[1].split()
-    state = fields[0]  # field 3
-    starttime_ticks = int(fields[19])  # field 22
-    btime: int | None = None
-    for line in Path("/proc/stat").read_text().splitlines():
-        if line.startswith("btime "):
-            btime = int(line.split()[1])
-            break
-    if btime is None:
-        return None
-    start_ms = btime * 1000 + (starttime_ticks * 1000) // os.sysconf("SC_CLK_TCK")
-    return start_ms, state
-
-
-def _pid_owns_wrapper(
-    pid: int,
-    wrapper: Path,
-    *,
-    identity_reader: Callable[[int], tuple[int, str] | None] = _read_proc_identity,
-) -> bool:
-    """True when ``pid`` is the ORIGINAL owning process of ``wrapper``:
-    alive, not a zombie, and started no later than the immutable
-    millisecond creation token embedded in the wrapper's name
-    (``<prefix><pid>-<epoch-ms>``).
-
-    Uses only immutable inputs (kernel start time + the token recorded at
-    creation). A terminated-but-unreaped (zombie) process is retained
-    evidence, not an active session. Any unobservable or ambiguous
-    identity returns False so the wrapper counts conservatively as
-    retained evidence rather than escaping the budget.
-    """
-    try:
-        suffix = wrapper.name[len(SESSION_TEMPROOT_PREFIX) :]
-        token_ms = int(suffix.split("-", 1)[1])
-    except (ValueError, IndexError):
-        return False
-    try:
-        identity = identity_reader(pid)
-    except (OSError, ValueError, IndexError):
-        return False
-    if identity is None:
-        return False
-    start_ms, state = identity
-    if state == "Z":
-        return False
-    # The original owner started well before it created the wrapper; a
-    # recycled pid necessarily started after the owner died, which is
-    # after creation. Kernel tick granularity blurs start times by up to
-    # one tick, so a start within that blur window after creation is
-    # classified CONSERVATIVELY as recycled (retained evidence) — the
-    # safe direction for the budget.
-    tick_ms = 1000 // os.sysconf("SC_CLK_TCK")
-    return start_ms + tick_ms <= token_ms
-
-
-def wrapper_retention_budget_failure(
+def wrapper_budget_failure(
     root: Path,
     *,
     budget: int = MAX_SESSION_WRAPPERS,
     listdir_fn: Callable[[str], list[str]] = os.listdir,
-    pid_alive_fn: Callable[[int, Path], bool] = _pid_owns_wrapper,
 ) -> str | None:
-    """Return a refusal message when the number of RETAINED owned
-    wrappers under ``root`` has reached the retention budget, else
-    ``None``.
+    """Return a refusal message when the number of owned wrappers under
+    ``root`` exceeds the retention budget, else ``None``.
 
-    A wrapper counts toward the budget only when it is real retained
-    evidence: a directory with the repo namespace prefix whose embedded
-    pid is no longer the original owning process (dead, or a recycled
-    pid belonging to a process started after the wrapper was created).
-    Wrappers of live owning sessions (including this one and any
-    concurrent foreign consumer) are active resources, not retained
-    evidence, and never trigger the refusal. Names without a parseable
-    pid count conservatively as retained. Symlinks never count. The
-    check is read-only: it never deletes or modifies anything. An
-    unenumerable root refuses fail-closed. This budget bounds
-    accumulation independently of inode reporting — on filesystems
-    without a reported inode limit the floor in
+    The budget bounds ALL owned wrappers under the root — retained
+    evidence AND active sessions alike. Combined with the create-then-
+    check admission in :func:`pytest_configure` (each session atomically
+    creates its own wrapper via exclusive ``mkdir`` and only then
+    counts), this keeps the committed total at or under the budget even
+    when sessions race: a session that pushes the count past the budget
+    releases its own just-created wrapper and refuses. Simultaneous
+    admissions may over-refuse — the safe direction. Symlinks never
+    count. An unenumerable root refuses fail-closed. On filesystems that
+    never report an inode limit (``f_files == 0``) the inode floor in
     :func:`inode_admission_failure` cannot fire, but this budget always
     applies.
     """
@@ -533,39 +470,30 @@ def wrapper_retention_budget_failure(
         return None
     except OSError as error:
         return (
-            "ENVIRONMENT-ADMISSION: cannot enumerate retained session "
-            f"wrappers under {root} ({error}); refusing to start "
-            "fail-closed. This is an environment precondition failure, "
-            "not a product test failure."
+            "ENVIRONMENT-ADMISSION: cannot enumerate session wrappers "
+            f"under {root} ({error}); refusing to start fail-closed. "
+            "This is an environment precondition failure, not a product "
+            "test failure."
         )
     accumulated = 0
     for name in names:
         if not name.startswith(SESSION_TEMPROOT_PREFIX):
             continue
         candidate = root / name
-        if not (candidate.is_dir() and not candidate.is_symlink()):
-            continue
-        digits = name[len(SESSION_TEMPROOT_PREFIX) :].split("-", 1)[0]
-        if digits.isdigit():
-            try:
-                if pid_alive_fn(int(digits), candidate):
-                    continue  # live owning session: active, not retained
-            except (OSError, ValueError, OverflowError):
-                pass  # unobservable pid: count conservatively
-        accumulated += 1
-    if accumulated >= budget:
+        if candidate.is_dir() and not candidate.is_symlink():
+            accumulated += 1
+    if accumulated > budget:
         return (
-            f"ENVIRONMENT-ADMISSION: {accumulated} retained "
-            f"{SESSION_TEMPROOT_PREFIX}* session wrappers (embedded pid "
-            "no longer running) under "
-            f"{root} reached the retention budget ({budget}); "
-            "failing/interrupted sessions keep their wrapper as bounded "
-            "retained evidence and later green sessions do not prune it. "
-            "Release wrappers you own per docs/ci-troubleshooting.md "
-            "section 5 (exact-identity verification), or run on a "
-            "filesystem with a reported inode limit and more headroom. "
-            "This is an environment precondition failure, not a product "
-            "test failure."
+            f"ENVIRONMENT-ADMISSION: {accumulated} "
+            f"{SESSION_TEMPROOT_PREFIX}* session wrappers under {root} "
+            f"exceed the retention budget ({budget}); the budget bounds "
+            "retained evidence from failing/interrupted sessions plus "
+            "active sessions, and later green sessions do not prune "
+            "retained evidence. Release wrappers you own per "
+            "docs/ci-troubleshooting.md section 5 (exact-identity "
+            "verification), or run on a filesystem with a reported inode "
+            "limit and more headroom. This is an environment precondition "
+            "failure, not a product test failure."
         )
     return None
 
@@ -601,12 +529,10 @@ def _admission_refusal(config: pytest.Config) -> str | None:
             "not a product test failure."
         )
     # Looked up at call time so deterministic fault injection (a
-    # monkeypatched os.statvfs / os.listdir) reaches the admission
-    # decision in-process.
-    inode_refusal = inode_admission_failure(probe, statvfs_fn=os.statvfs)
-    if inode_refusal is not None:
-        return inode_refusal
-    return wrapper_retention_budget_failure(probe, listdir_fn=os.listdir)
+    # monkeypatched os.statvfs) reaches the admission decision in-process.
+    # The wrapper-budget decision runs AFTER this session's wrapper is
+    # atomically created (create-then-check) — see pytest_configure.
+    return inode_admission_failure(probe, statvfs_fn=os.statvfs)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -639,6 +565,18 @@ def pytest_configure(config: pytest.Config) -> None:
         # already owns a wrapper (_session_temproot was set) — i.e. a
         # nested install attempt. Nothing further to establish here.
         return
+    # Create-then-check budget enforcement: this session's wrapper now
+    # exists (exclusive mkdir), so counting ALL owned wrappers under the
+    # canonical parent includes it. Racing sessions cannot both commit
+    # past the budget — one of them observes the other's wrapper and
+    # releases its own. Over-refusal under simultaneous admission is the
+    # safe direction; automatic pruning of retained evidence is never
+    # performed.
+    budget_refusal = wrapper_budget_failure(wrapper.parent, listdir_fn=os.listdir)
+    if budget_refusal is not None:
+        released = release_session_temproot()
+        assert released, "over-budget self-release of the just-created empty wrapper must succeed"
+        pytest.exit(budget_refusal, returncode=4)
 
 
 @pytest.hookimpl(trylast=True)

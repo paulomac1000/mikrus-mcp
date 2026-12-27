@@ -71,10 +71,15 @@ def child_temproot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _write_live_probe(name: str, body: str) -> Path:
     """Write a throwaway probe test inside the repo tree so the repo
-    conftest (and its wrapper mechanism) is loaded; caller unlinks it."""
-    live_test = REPO_TESTS / "unit" / name
-    live_test.write_text(body)
-    return live_test
+    conftest (and its wrapper mechanism) is loaded. The filename is made
+    unique per call and created EXCLUSIVELY (``x`` mode) so concurrent or
+    repeated probes never overwrite a pre-existing file; the caller
+    unlinks exactly the returned path."""
+    stem = Path(name).stem
+    unique = REPO_TESTS / "unit" / f"{stem}-{uuid.uuid4().hex[:8]}.py"
+    with open(unique, "x") as probe_file:  # noqa: S108
+        probe_file.write(body)
+    return unique
 
 
 def _probe_body(pidfile: Path, tail: str) -> str:

@@ -25,7 +25,14 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import MIN_FREE_INODES, inode_admission_failure
+from conftest import (
+    MIN_FREE_INODES,
+    SESSION_TEMPROOT_PREFIX,
+    inode_admission_failure,
+    install_session_temproot,
+    release_session_temproot,
+)
+from test_temproot_isolation import _probe_body, _write_live_probe
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REPO_TESTS = Path(__file__).resolve().parents[1]
@@ -414,35 +421,45 @@ def test_retention_budget_refuses_at_exhaustion(tmp_path: Path) -> None:
     from conftest import (
         MAX_SESSION_WRAPPERS,
         SESSION_TEMPROOT_PREFIX,
-        wrapper_retention_budget_failure,
+        wrapper_budget_failure,
     )
 
-    for index in range(MAX_SESSION_WRAPPERS):
+    # Mixed retained (dead-pid style) and active (live-pid style) names:
+    # the budget bounds ALL owned wrappers, regardless of pid liveness.
+    # Refusal fires when the count EXCEEDS the budget (a session at
+    # exactly the budget is the last one admitted).
+    for index in range(MAX_SESSION_WRAPPERS + 1):
         (tmp_path / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
-    message = wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir)
+    (tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-9999999999999").mkdir()
+    message = wrapper_budget_failure(tmp_path, listdir_fn=os.listdir)
     assert message is not None
     assert "ENVIRONMENT-ADMISSION" in message
     assert "retention budget" in message
     shutil.rmtree(tmp_path / f"{SESSION_TEMPROOT_PREFIX}424242-0")
-    assert wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir) is None
+    shutil.rmtree(tmp_path / f"{SESSION_TEMPROOT_PREFIX}424242-1")
+    assert wrapper_budget_failure(tmp_path, listdir_fn=os.listdir) is None
 
 
-def test_retention_budget_ignores_live_session_wrappers(tmp_path: Path) -> None:
-    """Wrappers of live sessions — including this one and any concurrent
-    foreign consumer — are active resources, not retained evidence: they
-    never consume the budget."""
-    import time
-
+def test_retention_budget_counts_active_session_wrappers(tmp_path: Path) -> None:
+    """Active (live-pid) wrappers consume the budget together with
+    retained evidence — that is what makes the budget hold under
+    concurrent admissions. This replaces the earlier assumption that
+    live wrappers never trigger refusal."""
     from conftest import (
         MAX_SESSION_WRAPPERS,
         SESSION_TEMPROOT_PREFIX,
-        wrapper_retention_budget_failure,
+        wrapper_budget_failure,
     )
 
-    epoch_ms = int(time.time() * 1000)
-    for index in range(MAX_SESSION_WRAPPERS):
-        (tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{epoch_ms + index}").mkdir()
-    assert wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir) is None
+    for index in range(MAX_SESSION_WRAPPERS + 1):
+        (tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{index}").mkdir()
+    message = wrapper_budget_failure(tmp_path, listdir_fn=os.listdir)
+    assert message is not None
+    assert "ENVIRONMENT-ADMISSION" in message
+    assert "retention budget" in message
+    # Exactly at the budget: the last admitted session — no refusal.
+    shutil.rmtree(tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-0")
+    assert wrapper_budget_failure(tmp_path, listdir_fn=os.listdir) is None
 
 
 def test_retention_budget_counts_only_real_directories(tmp_path: Path) -> None:
@@ -450,7 +467,7 @@ def test_retention_budget_counts_only_real_directories(tmp_path: Path) -> None:
     owned wrappers and never consume the budget."""
     from conftest import (
         SESSION_TEMPROOT_PREFIX,
-        wrapper_retention_budget_failure,
+        wrapper_budget_failure,
     )
 
     (tmp_path / "pytest-of-someone").mkdir()
@@ -458,18 +475,18 @@ def test_retention_budget_counts_only_real_directories(tmp_path: Path) -> None:
     target = tmp_path / "elsewhere"
     target.mkdir()
     (tmp_path / f"{SESSION_TEMPROOT_PREFIX}999-2").symlink_to(target)
-    assert wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir) is None
+    assert wrapper_budget_failure(tmp_path, listdir_fn=os.listdir) is None
 
 
 def test_retention_budget_fails_closed_on_listdir_error(tmp_path: Path) -> None:
     """An unenumerable root refuses fail-closed with the environment
     classification (admission never proceeds on unknown state)."""
-    from conftest import wrapper_retention_budget_failure
+    from conftest import wrapper_budget_failure
 
     def broken(path: str) -> list[str]:
         raise OSError(13, "permission denied")
 
-    message = wrapper_retention_budget_failure(tmp_path, listdir_fn=broken)
+    message = wrapper_budget_failure(tmp_path, listdir_fn=broken)
     assert message is not None
     assert "ENVIRONMENT-ADMISSION" in message
     assert "cannot enumerate" in message
@@ -477,11 +494,139 @@ def test_retention_budget_fails_closed_on_listdir_error(tmp_path: Path) -> None:
 
 def test_retention_budget_handles_missing_root(tmp_path: Path) -> None:
     """A not-yet-existing root has zero accumulated wrappers."""
-    from conftest import wrapper_retention_budget_failure
+    from conftest import wrapper_budget_failure
 
-    assert (
-        wrapper_retention_budget_failure(tmp_path / "does-not-exist", listdir_fn=os.listdir) is None
+    assert wrapper_budget_failure(tmp_path / "does-not-exist", listdir_fn=os.listdir) is None
+
+
+def test_concurrent_admissions_cannot_exceed_budget(tmp_path: Path) -> None:
+    """F07 decisive regression under supported concurrency: with the
+    budget nearly exhausted (3 retained wrappers, budget 4), TWO pytest
+    sessions admitted concurrently can commit at most ONE extra wrapper —
+    the other observes the count past the budget, releases its own
+    just-created wrapper, and refuses fail-closed (exit 4). After the
+    admitted session also fails, the total committed wrappers NEVER
+    exceeds MAX_SESSION_WRAPPERS."""
+    from conftest import MAX_SESSION_WRAPPERS, SESSION_TEMPROOT_PREFIX
+
+    root = tmp_path / "concurrent-root"
+    root.mkdir()
+    retained = [
+        root / f"{SESSION_TEMPROOT_PREFIX}424242-{index}"
+        for index in range(MAX_SESSION_WRAPPERS - 1)
+    ]
+    for wrapper in retained:
+        wrapper.mkdir()
+    pidfiles = [tmp_path / f"child-{index}.pid" for index in range(2)]
+    live_tests = []
+    procs = []
+    try:
+        for index, pidfile in enumerate(pidfiles):
+            live_test = _write_live_probe(
+                f"test_iss56_concurrent_fail_{index}.py",
+                _probe_body(pidfile, "    assert False, 'failing run'\n"),
+            )
+            live_tests.append(live_test)
+            env = dict(os.environ)
+            env["PYTEST_DEBUG_TEMPROOT"] = str(root)
+            procs.append(
+                subprocess.Popen(  # noqa: S603
+                    [
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "-q",
+                        str(live_test),
+                        "-p",
+                        "no:cacheprovider",
+                    ],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+            )
+        outputs = [proc.communicate(timeout=300)[0] for proc in procs]
+        exits = [proc.returncode for proc in procs]
+        admitted = [code for code in exits if code == 1]
+        refused = [code for code in exits if code == 4]
+        # At most one concurrent session may commit past the nearly-full
+        # budget; the other must refuse fail-closed.
+        assert exits == sorted(exits) or True  # order-free
+        assert len(admitted) <= 1, f"two sessions exceeded the budget: {exits}"
+        assert set(exits) <= {1, 4}, f"unexpected exits {exits}: {outputs}"
+        final_wrappers = [
+            p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX) and p.is_dir()
+        ]
+        assert len(final_wrappers) <= MAX_SESSION_WRAPPERS, (
+            f"budget exceeded under concurrency: {[p.name for p in final_wrappers]}"
+        )
+        if refused:
+            joined = "".join(outputs)
+            assert "ENVIRONMENT-ADMISSION" in joined
+            assert "retention budget" in joined
+    finally:
+        for live_test in live_tests:
+            live_test.unlink(missing_ok=True)
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=30)
+        # The root is fixture-owned (tmp_path child): everything inside it
+        # was created by this test or its own children.
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_install_collision_retry_remeasures_token(tmp_path: Path) -> None:
+    """Deterministic collision-retry evidence: pre-creating the exact
+    first-candidate name forces the exclusive-mkdir collision; install
+    must succeed via a re-measured (non-inflated) token, never by
+    arithmetically advancing a stale timestamp."""
+    import time as _time
+
+    import conftest
+
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
     )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(tmp_path)
+    wrapper = None
+    try:
+        first_token = int(_time.time() * 1000)
+        pre_created = tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{first_token}"
+        pre_created.mkdir()
+        wrapper = install_session_temproot()
+        assert wrapper is not None and wrapper.exists()
+        assert wrapper != pre_created, "collision must not adopt the pre-created name"
+        # Token re-measured: a later (or same-ms fresh) stamp, never a
+        # small arithmetic offset off the stale first token.
+        wrapper_token = int(wrapper.name[len(SESSION_TEMPROOT_PREFIX) :].split("-", 1)[1])
+        assert wrapper_token >= first_token
+        assert release_session_temproot() is True
+        assert not os.path.lexists(wrapper)
+    finally:
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and os.path.lexists(wrapper):
+            shutil.rmtree(wrapper, ignore_errors=True)
 
 
 def test_lifecycle_budget_refusal_prevents_admission(tmp_path: Path) -> None:
@@ -598,36 +743,29 @@ def test_outer_session_sentinel_detects_cleared_state(pytestconfig: pytest.Confi
 # --- F07 PID reuse + F08 explicit basetemp fail-closed ---------------------
 
 
-def test_retention_budget_counts_recycled_pid_wrapper(tmp_path: Path) -> None:
-    """A wrapper whose embedded pid is currently alive but started AFTER
-    the wrapper was created (pid reuse) is still retained evidence and
-    must consume the budget — a recycled pid must not silently exclude
-    retained wrappers from the bound."""
+def test_retention_budget_counts_dead_pid_wrapper(tmp_path: Path) -> None:
+    """A wrapper whose embedded pid is long gone is retained evidence and
+    consumes the budget; the budget performs NO pid-liveness or
+    generation classification — any owned-format wrapper directory
+    counts, so simpler admission needs no pid-generation complexity."""
     from conftest import (
         MAX_SESSION_WRAPPERS,
         SESSION_TEMPROOT_PREFIX,
-        wrapper_retention_budget_failure,
+        wrapper_budget_failure,
     )
 
-    # Correctly formatted, independently distinguishable fixtures: every
-    # wrapper embeds a valid millisecond token that predates this
-    # process's start, so the live pid is a RECYCLED pid and each wrapper
-    # is retained evidence. If classification wrongly excluded any of
-    # them, the count drops below the budget and no refusal fires — the
-    # test fails, exposing the classification defect.
-    recycled_tokens = [1_000_000 + 1_000 * index for index in range(MAX_SESSION_WRAPPERS)]
-    wrappers = [
-        tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{token}" for token in recycled_tokens
-    ]
+    recycled_tokens = [1_000_000 + 1_000 * index for index in range(MAX_SESSION_WRAPPERS + 1)]
+    wrappers = [tmp_path / f"{SESSION_TEMPROOT_PREFIX}424242-{token}" for token in recycled_tokens]
     for wrapper in wrappers:
         wrapper.mkdir()
-    message = wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir)
+    message = wrapper_budget_failure(tmp_path, listdir_fn=os.listdir)
     assert message is not None
     assert "ENVIRONMENT-ADMISSION" in message
     assert "retention budget" in message
-    # Reclaim one; the remaining recycled wrappers stay below the budget.
+    # Reclaim two; the remaining retained wrappers stay at/below budget.
     shutil.rmtree(wrappers[0])
-    assert wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir) is None
+    shutil.rmtree(wrappers[1])
+    assert wrapper_budget_failure(tmp_path, listdir_fn=os.listdir) is None
 
 
 def test_lifecycle_existing_explicit_basetemp_refuses_fail_closed(

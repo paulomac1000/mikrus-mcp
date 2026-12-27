@@ -100,14 +100,23 @@ asyncio_mode = "auto"
 # failing/interrupted sessions is NOT pruned by subsequent green sessions —
 # it accumulates as bounded retained evidence until the operator reclaims
 # it via the recovery procedure (see docs/ci-troubleshooting.md §5) or the
-# admission gate refuses: the conftest gate refuses to start the suite when
-# RETAINED wrappers (embedded pid no longer its original owning process —
-# dead or recycled, determined from kernel process start time and the
-# immutable creation-epoch token) reach MAX_SESSION_WRAPPERS (default 4)
-# or when the probed filesystem's free-inode floor is breached (filesystems
-# without a reported inode limit enforce the wrapper budget only; the
-# refusal message names the wrapper pattern for exact-identity operator
-# reclamation).
+# admission gate refuses: the conftest gate refuses to start the suite
+# when ALL owned wrappers under the probed root — retained evidence from
+# failing/interrupted sessions PLUS active sessions — exceed
+# MAX_SESSION_WRAPPERS (default 4), or when the probed filesystem's
+# free-inode floor is breached (filesystems without a reported inode
+# limit enforce the wrapper budget only; the refusal message names the
+# wrapper pattern for exact-identity operator reclamation). Enforcement
+# is create-then-check: the session's wrapper is created by an exclusive
+# mkdir during admission and only then counted, so concurrent sessions
+# cannot commit past the budget — an over-budget session releases its
+# own just-created wrapper and refuses; retained evidence is never
+# pruned automatically. Enforcement
+# is create-then-check: each session's wrapper is created by an exclusive
+# mkdir during admission and only then counted, so concurrent sessions
+# cannot commit past the budget — an over-budget session releases its own
+# just-created wrapper and refuses; automatic pruning of retained
+# evidence is never performed.
 tmp_path_retention_policy = "failed"
 markers = [
   "unit: deterministic unit tests with no external I/O",

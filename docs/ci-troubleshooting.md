@@ -198,18 +198,18 @@ issue #56:
    suite (exit code 4, message prefixed `ENVIRONMENT-ADMISSION:`) when the
    effective temporary filesystem — an explicit `--basetemp` destination if
    given, otherwise the default temporary root — has fewer than 262,144
-   free inodes, OR when the number of retained `mikrus-mcp-pytest-*`
-   session wrappers under that root has reached the retention budget
+   free inodes, OR when the number of `mikrus-mcp-pytest-*`
+   session wrappers under that root exceeds the retention budget
    (`MAX_SESSION_WRAPPERS`, default 4 — pytest's default retention count
-   of 3 numbered directories plus the active session).    A wrapper counts
-   as retained evidence only when its embedded pid is no longer its
-   original owning process — dead, or a recycled pid whose process started
-   after the wrapper's immutable creation-epoch token. Ownership is
-   determined from the kernel process start time and the epoch token in
-   the wrapper name, never from mutable directory timestamps; unknown or
-   unverifiable process identity counts conservatively as retained.
-   Wrappers of live owning sessions (including concurrent foreign
-   consumers) never trigger the refusal. The budget bounds
+   of 3 numbered directories plus the active session). The budget bounds
+   ALL owned wrappers — retained evidence from failing/interrupted
+   sessions PLUS active sessions — which is what keeps it enforceable
+   under concurrent admissions: each session's wrapper is created by an
+   exclusive `mkdir` during admission and only then counted, so an
+   over-budget session releases its own just-created wrapper and refuses
+   (simultaneous admissions may over-refuse; the committed total never
+   exceeds the budget). The gate never prunes retained evidence
+   automatically. The budget bounds
    accumulation independently of inode reporting: filesystems that never
    report an inode limit (`f_files == 0`, e.g. btrfs dynamic allocation)
    pass the inode floor but still enforce the wrapper budget, so
@@ -267,31 +267,39 @@ procedure:
 2. List `mikrus-mcp-pytest-<pid>-<epoch-ms>` directories directly under that
    filesystem's temporary root — these are the only candidates; ignore the
    shared `pytest-of-<user>` root entirely.
-3. Establish custody per candidate, immediately before removal —
-   name, UID, age or appearance NEVER prove ownership on their own:
-   the embedded `<pid>` is no longer the original owning process (dead,
-   or recycled — a live process that started AFTER the wrapper's
-   `<epoch-ms>` token belongs to the recycled pid, and the wrapper is
-   still retained evidence), it has no surviving child process still
-   using the directory (check child pids / open files, not just the pid
-   alone); the path is owned by your UID; it is not a symlink (use
-   `ls -ld`, not `ls -l`); and its contents are structurally
-   pytest-produced — only `pytest-of-<user>` directories, numbered
-   `pytest-<N>` directories, `pytest-current` symlinks, and pytest's own
-   test-artifact entries inside numbered directories. For sessions whose
-   identity receipt you captured (the child's JSON with the wrapper
-   pathname and its `(device, inode)`), verify that exact identity
-   before removal — that receipt is the strongest custody evidence.
-   When no receipt exists, the conjunction of the checks above
-   (process-generation classification, structural pytest-only content,
-   UID match, no symlink, no surviving child user) is the required
-   positive custody evidence; if any check is inconclusive, custody is
-   NOT established. Unknown entries mean unknown ownership: do not
-   remove that wrapper.
-4. Remove exactly the verified wrapper directories (a plain
-   `rm -rf <one verified wrapper>` is acceptable at this point BECAUSE the
-   structural verification passed for that exact path), then independently
-   re-read the directory listing to confirm removal.
+3. Establish DELETION AUTHORITY per candidate — quiescence, UID match,
+   pathname, age and pytest-only structure are ADDITIONAL safety
+   conditions and never substitutes for ownership:
+   * STRONGEST: exact creation custody — the `(device, inode)` identity
+     recorded by the session that created the wrapper (the conftest
+     records it; child sessions can publish it as an identity receipt).
+     Re-verify with `stat -c '%D %i'` immediately before removal and
+     abort on any mismatch.
+   * Otherwise: another QUALIFIED, AUTHORITATIVE attribution of the
+     resource to your own sessions (e.g. your own orchestration audit
+     records binding the wrapper pathname and creation time to a session
+     you ran). Assertions about pid liveness, UID or directory structure
+     alone do NOT establish this.
+   * ADDITIONAL conditions, all required on top of ownership: the
+     embedded `<pid>` is no longer the original owning process (dead, or
+     a recycled pid that started after the `<epoch-ms>` token) and no
+     surviving child process still uses the directory (check child pids /
+     open files); the path is owned by your UID; it is not a symlink
+     (use `ls -ld`, not `ls -l`); contents are structurally
+     pytest-produced — only `pytest-of-<user>` directories, numbered
+     `pytest-<N>` directories, `pytest-current` symlinks, and pytest's
+     own test-artifact entries inside numbered directories.
+   * UNCERTAINTY = RETAIN: if ownership cannot be established or any
+     condition is inconclusive, do NOT remove that wrapper. Unknown
+     entries mean unknown ownership.
+4. Re-verify the recorded identity (or qualified attribution) with one
+   final `stat` immediately before removal; remove exactly the verified
+   wrapper directories (a plain `rm -rf <one verified wrapper>` is
+   acceptable at this point BECAUSE deletion authority AND the safety
+   conditions passed for that exact path); then perform a POSITIVE
+   ABSENCE readback — independently re-read the directory listing and
+   confirm the wrapper is gone. NEVER delete the shared `pytest-of-<user>`
+   root itself.
 
 Never delete the whole `pytest-of-<user>` root, any `pytest-<N>` numbered
 directory inside it, or any directory whose ownership you cannot attribute
