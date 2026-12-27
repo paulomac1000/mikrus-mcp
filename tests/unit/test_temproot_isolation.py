@@ -69,7 +69,7 @@ def _write_live_probe(name: str, body: str) -> Path:
 
 def _probe_body(pidfile: Path, tail: str) -> str:
     return (
-        "import os\n"
+        "import os, time\n"
         "def test_probe(tmp_path):\n"
         f"    (tmp_path / 'started').write_text('1')\n"
         f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
@@ -280,11 +280,16 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
             process.wait(timeout=30)
         live_test.unlink(missing_ok=True)
 
+    # Verify the child was actually running when the signal arrived
+    # (the polling loop above already confirmed the started marker exists
+    # inside the child's owned tmp via the wrapper glob).
+    assert child_pid > 0
     assert process.returncode != 0, "interrupted session must not report success"
     wrappers = _wrapper_glob(child_pid)
     assert len(wrappers) == 1, f"residue must be confined to one owned wrapper: {wrappers}"
     wrapper = wrappers[0]
-    assert list(wrapper.glob("pytest-of-*/pytest-*")), "numbered residue retained in owned wrapper"
+    numbered = list(wrapper.glob("pytest-of-*/pytest-*"))
+    assert numbered, "numbered residue retained in owned wrapper"
     assert foreign_wrapper.is_dir(), "concurrent foreign wrapper must survive"
     # Nothing leaked into the shared per-user root.
     shared_now = _shared_numbered_root()
@@ -465,8 +470,9 @@ def test_release_removes_own_wrapper_with_readback(tmp_path: Path) -> None:
 
 
 def test_install_respects_existing_override(tmp_path: Path) -> None:
-    """An operator- or parent-provided PYTEST_DEBUG_TEMPROOT is respected:
-    no owned wrapper is created and the override is untouched."""
+    """An operator-provided PYTEST_DEBUG_TEMPROOT receives a repo-namespaced
+    owned wrapper inside itself (the override path is the parent, not
+    bypassed). The override env value is updated to point at the wrapper."""
     import conftest
 
     override = tmp_path / "operator-override"
@@ -482,15 +488,18 @@ def test_install_respects_existing_override(tmp_path: Path) -> None:
     conftest._session_temproot_generated_override = False
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(override)
     try:
-        assert install_session_temproot() is None
-        assert not list(tmp_path.glob(f"{SESSION_TEMPROOT_PREFIX}*"))
-        assert os.environ["PYTEST_DEBUG_TEMPROOT"] == str(override)
+        wrapper = install_session_temproot()
+        assert wrapper is not None and wrapper.exists()
+        assert wrapper.parent == override
+        assert os.environ["PYTEST_DEBUG_TEMPROOT"] == str(wrapper)
     finally:
         conftest._session_temproot = saved[0]
         conftest._session_temproot_identity = saved[1]
         conftest._session_temproot_generated_override = saved[2]
         os.environ.clear()
         os.environ.update(saved_env)
+        if wrapper and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
 
 
 def test_release_restores_environment_and_allows_reinstall(tmp_path: Path) -> None:
