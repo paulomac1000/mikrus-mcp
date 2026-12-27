@@ -438,12 +438,21 @@ def inode_admission_failure(
 
 
 def _pid_owns_wrapper(pid: int, wrapper: Path) -> bool:
-    """True when ``pid`` is alive AND started no later than the wrapper's
-    creation — i.e. it is the session that created the wrapper, not a
-    later process that inherited a recycled pid. A recycled pid must not
-    silently exclude a retained wrapper from the budget.
+    """True when ``pid`` is alive AND started no later than the immutable
+    creation-epoch token embedded in the wrapper's name
+    (``<prefix><pid>-<epoch>``) — i.e. it is the session that created the
+    wrapper, not a later process that inherited a recycled pid.
+
+    Uses only immutable inputs: the kernel's process start time
+    (``/proc/<pid>/stat`` field 22 + ``/proc/stat`` btime) and the epoch
+    token recorded at wrapper creation. Directory mtime is deliberately
+    NOT used (it is mutable). Any unobservable or ambiguous process
+    identity returns False so the wrapper counts conservatively as
+    retained evidence rather than escaping the budget.
     """
     try:
+        suffix = wrapper.name[len(SESSION_TEMPROOT_PREFIX) :]
+        epoch_token = int(suffix.split("-", 1)[1])
         stat_text = Path(f"/proc/{pid}/stat").read_text()
         starttime_ticks = int(stat_text.rsplit(") ", 1)[1].split()[19])  # field 22
         btime: int | None = None
@@ -452,9 +461,11 @@ def _pid_owns_wrapper(pid: int, wrapper: Path) -> bool:
                 btime = int(line.split()[1])
                 break
         if btime is None:
-            return Path(f"/proc/{pid}").exists()
+            return False  # unobservable boot identity: count as retained
         proc_start = btime + starttime_ticks / os.sysconf("SC_CLK_TCK")
-        return proc_start <= os.lstat(wrapper).st_mtime + 1.0
+        # A process that started before the wrapper's creation epoch is
+        # the original owner; a later start means the pid was recycled.
+        return proc_start <= epoch_token + 1.0
     except (OSError, ValueError, IndexError):
         return False
 

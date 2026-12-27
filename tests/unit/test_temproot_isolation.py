@@ -42,21 +42,31 @@ _WRAPPER_BASE = Path(tempfile.gettempdir())
 _SHARED_USER = getpass.getuser()
 
 
-def _wrapper_glob(pid: int) -> list[Path]:
-    """The owned wrapper(s) bound to a specific child pid: name embeds the
-    pid exactly; epoch may carry collision shifts."""
-    return sorted(_WRAPPER_BASE.glob(f"{SESSION_TEMPROOT_PREFIX}{pid}-*"))
+def _wrapper_glob(pid: int, root: Path | None = None) -> list[Path]:
+    """OBSERVATIONAL ONLY — never deletion authority. Lists directories
+    whose name embeds ``pid`` under ``root`` (default: shared temp root)."""
+    base = root if root is not None else _WRAPPER_BASE
+    return sorted(base.glob(f"{SESSION_TEMPROOT_PREFIX}{pid}-*"))
 
 
-def _shared_numbered_root() -> Path:
-    return _WRAPPER_BASE / f"pytest-of-{_SHARED_USER}"
+def _shared_numbered_root(root: Path | None = None) -> Path:
+    base = root if root is not None else _WRAPPER_BASE
+    return base / f"pytest-of-{_SHARED_USER}"
 
 
 @pytest.fixture
-def clean_session_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Children must exercise the wrapper mechanism itself, so the outer
-    session's temproot override is removed from their environment."""
-    monkeypatch.delenv("PYTEST_DEBUG_TEMPROOT", raising=False)
+def child_temproot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Fixture-owned disposable parent for every subprocess scenario.
+
+    Children inherit this override, so their owned wrapper is created
+    INSIDE this disposable root (the operator-override path of
+    ``install_session_temproot``) rather than in the shared temporary
+    directory. All synthetic foreign fixtures live here too.
+    """
+    root = tmp_path / "child-temproot"
+    root.mkdir()
+    monkeypatch.setenv("PYTEST_DEBUG_TEMPROOT", str(root))
+    return root
 
 
 def _write_live_probe(name: str, body: str) -> Path:
@@ -68,13 +78,64 @@ def _write_live_probe(name: str, body: str) -> Path:
 
 
 def _probe_body(pidfile: Path, tail: str) -> str:
+    """Probe body that records the child's exact pid AND its owned wrapper
+    pathname + filesystem identity (dev, ino) into a JSON receipt. The
+    parent uses that receipt — never a PID/prefix/glob — as custody
+    authority for external reclamation."""
+    receiptfile = pidfile.with_name(f"{pidfile.stem}-identity.json")
     return (
-        "import os, time\n"
+        "import json, os, time\n"
+        "import conftest\n"
         "def test_probe(tmp_path):\n"
-        f"    (tmp_path / 'started').write_text('1')\n"
+        "    (tmp_path / 'started').write_text('1')\n"
         f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+        "    wrapper = conftest._session_temproot\n"
+        "    identity = conftest._session_temproot_identity\n"
+        f"    open({str(receiptfile)!r}, 'w').write(json.dumps({{\n"
+        "        'pid': os.getpid(),\n"
+        "        'wrapper': str(wrapper) if wrapper else None,\n"
+        "        'dev': identity[0] if identity else None,\n"
+        "        'ino': identity[1] if identity else None,\n"
+        "    }))\n"
         f"{tail}\n"
     )
+
+
+def _child_identity_receipt(pidfile: Path, deadline_s: float = 60.0) -> dict[str, object]:
+    """Wait for and parse the child's exact identity receipt."""
+    import json
+
+    receiptfile = pidfile.with_name(f"{pidfile.stem}-identity.json")
+    deadline = time.monotonic() + deadline_s
+    while time.monotonic() < deadline:
+        try:
+            return json.loads(receiptfile.read_text())
+        except (OSError, ValueError):
+            time.sleep(0.1)
+    raise AssertionError("child identity receipt never recorded")
+
+
+def _reclaim_child_wrapper(receiptfile: Path, disposable_root: Path) -> None:
+    """Reclaim ONLY the exact wrapper reported by the child, after
+    verifying containment in the fixture-owned disposable root, the
+    captured (dev, ino) identity, and the pid-bound name. Never uses a
+    glob/PID as deletion authority; a substituted or foreign directory
+    fails closed and survives."""
+    import json
+
+    data = json.loads(receiptfile.read_text())
+    wrapper = Path(str(data["wrapper"]))
+    assert wrapper.name.startswith(f"{SESSION_TEMPROOT_PREFIX}{data['pid']}-")
+    assert wrapper.resolve().is_relative_to(disposable_root.resolve()), (
+        f"wrapper {wrapper} outside fixture-owned root {disposable_root}"
+    )
+    assert not wrapper.is_symlink(), "refusing to reclaim a symlink"
+    observed = os.lstat(wrapper)
+    assert (observed.st_dev, observed.st_ino) == (data["dev"], data["ino"]), (
+        "child wrapper identity mismatch — refusing reclamation"
+    )
+    shutil.rmtree(wrapper)
+    assert not os.path.lexists(wrapper)
 
 
 def _read_child_pid(pidfile: Path, deadline_s: float = 60.0) -> int:
@@ -103,8 +164,8 @@ def _run_real_suite(
     )
 
 
-def _single_owned_wrapper(pid: int) -> Path:
-    candidates = _wrapper_glob(pid)
+def _single_owned_wrapper(pid: int, root: Path | None = None) -> Path:
+    candidates = _wrapper_glob(pid, root)
     live = [c for c in candidates if c.is_dir() and not c.is_symlink()]
     assert len(live) == 1, f"expected exactly one owned wrapper for pid {pid}: {candidates}"
     return live[0]
@@ -114,19 +175,19 @@ def _single_owned_wrapper(pid: int) -> Path:
 
 
 def test_green_session_removes_own_wrapper_and_never_touches_foreign_resources(
-    tmp_path: Path, clean_session_env: None
+    tmp_path: Path, child_temproot: Path
 ) -> None:
     """A green session removes exactly its own pid-bound wrapper
     (independent readback) and never touches the shared pytest-of-<user>
     root: a same-UID foreign numbered directory, foreign garbage, an
     unknown marker, and a foreign wrapper created after this test started
     all survive untouched."""
-    shared = _shared_numbered_root()
+    shared = _shared_numbered_root(child_temproot)
     unique = uuid.uuid4().hex[:8]
     foreign_numbered = shared / f"pytest-999999-{unique}"
     foreign_garbage = shared / f"garbage-foreign-{unique}"
     marker = shared / f"mikrus-foreign-marker-{unique}.txt"
-    foreign_wrapper = _WRAPPER_BASE / f"{SESSION_TEMPROOT_PREFIX}999991-{unique}"
+    foreign_wrapper = child_temproot / f"{SESSION_TEMPROOT_PREFIX}999991-{unique}"
     for directory in (foreign_numbered, foreign_garbage, foreign_wrapper):
         directory.mkdir(parents=True, exist_ok=True)
     (foreign_numbered / "foreign-debug.txt").write_text("diagnostics")
@@ -142,8 +203,8 @@ def test_green_session_removes_own_wrapper_and_never_touches_foreign_resources(
         assert done.returncode == 0, done.stdout + done.stderr
         child_pid = _read_child_pid(pidfile)
         # Independent readback: the child's own pid-bound wrapper is gone.
-        assert _wrapper_glob(child_pid) == [], (
-            f"green session left its own wrapper behind: {_wrapper_glob(child_pid)}"
+        assert _wrapper_glob(child_pid, child_temproot) == [], (
+            f"green session left its own wrapper behind: {_wrapper_glob(child_pid, child_temproot)}"
         )
     finally:
         live_test.unlink(missing_ok=True)
@@ -163,7 +224,7 @@ def test_green_session_removes_own_wrapper_and_never_touches_foreign_resources(
     shutil.rmtree(foreign_wrapper)
 
 
-def test_repeated_green_runs_do_not_accumulate(tmp_path: Path, clean_session_env: None) -> None:
+def test_repeated_green_runs_do_not_accumulate(tmp_path: Path, child_temproot: Path) -> None:
     """Three consecutive green owned runs each remove their own wrapper:
     retention cannot accumulate across owned runs."""
     pidfile = tmp_path / "child.pid"
@@ -177,8 +238,9 @@ def test_repeated_green_runs_do_not_accumulate(tmp_path: Path, clean_session_env
             done = _run_real_suite(live_test)
             assert done.returncode == 0, done.stdout + done.stderr
             child_pid = _read_child_pid(pidfile)
-            assert _wrapper_glob(child_pid) == [], (
-                f"green session left its own wrapper behind: {_wrapper_glob(child_pid)}"
+            assert _wrapper_glob(child_pid, child_temproot) == [], (
+                "green session left its own wrapper behind: "
+                f"{_wrapper_glob(child_pid, child_temproot)}"
             )
     finally:
         live_test.unlink(missing_ok=True)
@@ -189,14 +251,14 @@ def test_repeated_green_runs_do_not_accumulate(tmp_path: Path, clean_session_env
 
 
 def test_failing_session_retains_bounded_owned_residue(
-    tmp_path: Path, clean_session_env: None
+    tmp_path: Path, child_temproot: Path
 ) -> None:
     """A failing session keeps its numbered debug residue inside its own
     pid-bound wrapper (explicit retained-evidence disposition), nothing
     escapes the wrapper, concurrent foreign wrappers survive, and
     owner-side recovery afterwards removes exactly that wrapper with an
     independent readback."""
-    foreign_wrapper = _WRAPPER_BASE / f"{SESSION_TEMPROOT_PREFIX}888887-{uuid.uuid4().hex[:8]}"
+    foreign_wrapper = child_temproot / f"{SESSION_TEMPROOT_PREFIX}888887-{uuid.uuid4().hex[:8]}"
     foreign_wrapper.mkdir(parents=True)
     pidfile = tmp_path / "child.pid"
     live_test = _write_live_probe(
@@ -207,7 +269,7 @@ def test_failing_session_retains_bounded_owned_residue(
         done = _run_real_suite(live_test)
         assert done.returncode == 1
         child_pid = _read_child_pid(pidfile)
-        wrappers = _wrapper_glob(child_pid)
+        wrappers = _wrapper_glob(child_pid, child_temproot)
         assert len(wrappers) == 1, f"expected exactly one owned wrapper: {wrappers}"
         wrapper = wrappers[0]
         assert list(wrapper.glob("pytest-of-*/pytest-*")), (
@@ -220,8 +282,8 @@ def test_failing_session_retains_bounded_owned_residue(
     # Owner-side recovery of the exactly identified, now-quiescent owned
     # wrapper, followed by an independent readback. The foreign wrapper is
     # untouched.
-    shutil.rmtree(wrappers[0])
-    assert _wrapper_glob(child_pid) == []
+    _reclaim_child_wrapper(pidfile.with_name(f"{pidfile.stem}-identity.json"), child_temproot)
+    assert _wrapper_glob(child_pid, child_temproot) == []
     assert foreign_wrapper.is_dir()
     shutil.rmtree(foreign_wrapper)
 
@@ -231,7 +293,7 @@ def test_failing_session_retains_bounded_owned_residue(
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGKILL])
 def test_interrupted_session_confines_residue_to_owned_wrapper(
-    tmp_path: Path, sig: signal.Signals, clean_session_env: None
+    tmp_path: Path, sig: signal.Signals, child_temproot: Path
 ) -> None:
     """SIGINT, SIGTERM and SIGKILL all leave the residue confined inside the
     owned wrapper (never in the shared root); owner-side external recovery
@@ -246,7 +308,7 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
     """
     import json
 
-    foreign_wrapper = _WRAPPER_BASE / f"{SESSION_TEMPROOT_PREFIX}777776-{uuid.uuid4().hex[:8]}"
+    foreign_wrapper = child_temproot / f"{SESSION_TEMPROOT_PREFIX}777776-{uuid.uuid4().hex[:8]}"
     foreign_wrapper.mkdir(parents=True)
     pidfile = tmp_path / "child.pid"
     child_log = tmp_path / "child-output.log"
@@ -292,7 +354,7 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
         deadline = time.monotonic() + 30
         started = False
         while time.monotonic() < deadline:
-            wrappers = _wrapper_glob(child_pid)
+            wrappers = _wrapper_glob(child_pid, child_temproot)
             if wrappers and list(wrappers[0].glob("pytest-of-*/pytest-*/test_probe0/started")):
                 started = True
                 break
@@ -306,8 +368,13 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
         os.kill(child_pid, 0)  # raises ProcessLookupError if already gone
         receipt["poll_before_signal"] = None
         receipt["liveness_before_signal"] = True
+        receipt["signal_requested"] = sig.name
+        try:
+            process.send_signal(sig)
+        except OSError as error:
+            receipt["signal_delivery_error"] = repr(error)
+            raise
         receipt["signal_delivered"] = sig.name
-        process.send_signal(sig)
         process.wait(timeout=120)
         receipt["returncode"] = process.returncode
         receipt["child_output_tail"] = child_log.read_text(errors="replace")[-600:]
@@ -339,7 +406,7 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
         f"{sig.name} must produce disposition {expected_disposition}, "
         f"got {process.returncode}; receipt={receipt_path}"
     )
-    wrappers = _wrapper_glob(child_pid)
+    wrappers = _wrapper_glob(child_pid, child_temproot)
     assert len(wrappers) == 1, f"residue must be confined to one owned wrapper: {wrappers}"
     wrapper = wrappers[0]
     numbered = list(wrapper.glob("pytest-of-*/pytest-*"))
@@ -348,14 +415,14 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
         "concurrent foreign wrapper must survive through signal delivery"
     )
     # Nothing leaked into the shared per-user root.
-    shared_now = _shared_numbered_root()
+    shared_now = _shared_numbered_root(child_temproot)
     if shared_now.exists():
         leaked = [p for p in shared_now.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
         assert leaked == [], "owned session must never write into the shared per-user root"
 
     # Owner-side external recovery of the exactly identified owned wrapper.
-    shutil.rmtree(wrapper)
-    assert _wrapper_glob(child_pid) == []
+    _reclaim_child_wrapper(pidfile.with_name(f"{pidfile.stem}-identity.json"), child_temproot)
+    assert _wrapper_glob(child_pid, child_temproot) == []
 
 
 # --- release decision unit tests (foreign / unknown / substitution) --------
@@ -651,7 +718,7 @@ def test_release_restores_environment_and_allows_reinstall(tmp_path: Path) -> No
 
 
 def test_explicit_basetemp_session_skips_wrapper_creation(
-    tmp_path: Path, clean_session_env: None
+    tmp_path: Path, child_temproot: Path
 ) -> None:
     """A session with an explicit --basetemp creates no owned wrapper (the
     operator owns that destination) and runs against the given path."""
@@ -666,7 +733,7 @@ def test_explicit_basetemp_session_skips_wrapper_creation(
         assert done.returncode == 0, done.stdout + done.stderr
         child_pid = _read_child_pid(pidfile)
         # No owned wrapper for the child: explicit basetemp skips creation.
-        assert _wrapper_glob(child_pid) == []
+        assert _wrapper_glob(child_pid, child_temproot) == []
         # The operator-owned destination was created and used by pytest
         # (its per-test residue is removed at teardown by policy "failed",
         # but pytest would never have materialized the path otherwise).
@@ -683,7 +750,7 @@ def test_explicit_basetemp_session_skips_wrapper_creation(
 
 
 def test_plain_assertion_failure_does_not_pass_signal_acceptance(
-    tmp_path: Path, clean_session_env: None
+    tmp_path: Path, child_temproot: Path
 ) -> None:
     """Negative control for the interrupted-session acceptance: an
     ordinary assertion failure inside the probe must NOT satisfy the
@@ -701,16 +768,16 @@ def test_plain_assertion_failure_does_not_pass_signal_acceptance(
         # A plain failure must never look like a signal disposition.
         assert done.returncode not in (2, -2, 130, -9, 137, -15, 143)
         child_pid = _read_child_pid(pidfile)
-        wrappers = _wrapper_glob(child_pid)
+        wrappers = _wrapper_glob(child_pid, child_temproot)
         assert len(wrappers) == 1, f"residue must stay confined: {wrappers}"
-        shutil.rmtree(wrappers[0])
-        assert _wrapper_glob(child_pid) == []
+        _reclaim_child_wrapper(pidfile.with_name(f"{pidfile.stem}-identity.json"), child_temproot)
+        assert _wrapper_glob(child_pid, child_temproot) == []
     finally:
         live_test.unlink(missing_ok=True)
 
 
 def test_startup_failure_does_not_pass_signal_acceptance(
-    tmp_path: Path, clean_session_env: None
+    tmp_path: Path, child_temproot: Path
 ) -> None:
     """Negative control: a probe that cannot even start (SystemExit at
     collection) fails the run with its own deterministic code — no signal
@@ -734,7 +801,7 @@ def test_startup_failure_does_not_pass_signal_acceptance(
 
 
 def test_consecutive_failing_runs_accumulate_bounded_residue(
-    tmp_path: Path, clean_session_env: None
+    tmp_path: Path, child_temproot: Path
 ) -> None:
     """F07: consecutive failing/interrupted runs each retain exactly one
     owned wrapper (bounded retained evidence per run); the accumulation
@@ -743,6 +810,7 @@ def test_consecutive_failing_runs_accumulate_bounded_residue(
     exact pid-bound identity."""
     pids: list[int] = []
     wrappers: list[Path] = []
+    receipts: list[Path] = []
     for index in range(2):
         pidfile = tmp_path / f"child-{index}.pid"
         live_test = _write_live_probe(
@@ -754,13 +822,59 @@ def test_consecutive_failing_runs_accumulate_bounded_residue(
             assert done.returncode == 1
             pid = _read_child_pid(pidfile)
             pids.append(pid)
-            wrappers.append(_single_owned_wrapper(pid))
+            wrappers.append(_single_owned_wrapper(pid, child_temproot))
+            receipts.append(pidfile.with_name(f"{pidfile.stem}-identity.json"))
         finally:
             live_test.unlink(missing_ok=True)
     names = {w.name for w in wrappers}
     assert len(names) == 2, f"each failing run retains its own wrapper: {names}"
-    # Owner-side recovery of exactly these pid-bound wrappers.
-    for wrapper in wrappers:
-        shutil.rmtree(wrapper)
+    # Owner-side recovery of exactly these identity-bound wrappers.
+    for receipt in receipts:
+        _reclaim_child_wrapper(receipt, child_temproot)
     for pid in pids:
-        assert _wrapper_glob(pid) == []
+        assert _wrapper_glob(pid, child_temproot) == []
+
+
+# --- F09: identity-bound recovery refuses foreign/substituted wrappers ----
+
+
+def test_reclaim_refuses_substituted_pid_matching_wrapper(
+    tmp_path: Path, child_temproot: Path
+) -> None:
+    """A foreign directory placed at the exact pathname reported by a
+    child (same pid-bound name, different filesystem identity) must NOT be
+    deleted by external recovery — PID/prefix/glob alone is never custody
+    authority. The foreign directory survives the refused reclamation."""
+    import json
+
+    pid = 424242
+    reported = child_temproot / f"{SESSION_TEMPROOT_PREFIX}{pid}-1798000000"
+    reported.mkdir()
+    original_identity = os.lstat(reported)
+    # Substitute a foreign directory at the same pathname (different inode).
+    kept = child_temproot / f"{SESSION_TEMPROOT_PREFIX}{pid}-1798000000-kept"
+    reported.rename(kept)
+    foreign = child_temproot / reported.name
+    foreign.mkdir()
+    foreign_identity = os.lstat(foreign)
+    assert (foreign_identity.st_dev, foreign_identity.st_ino) != (
+        original_identity.st_dev,
+        original_identity.st_ino,
+    )
+    receipt = tmp_path / "child-identity.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "pid": pid,
+                "wrapper": str(reported),
+                "dev": original_identity.st_dev,
+                "ino": original_identity.st_ino,
+            }
+        )
+    )
+    import pytest as _pytest
+
+    with _pytest.raises(AssertionError, match="identity mismatch"):
+        _reclaim_child_wrapper(receipt, child_temproot)
+    assert foreign.is_dir(), "substituted foreign directory must survive"
+    assert kept.is_dir(), "original directory must survive"

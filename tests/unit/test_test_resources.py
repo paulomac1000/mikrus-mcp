@@ -431,14 +431,17 @@ def test_retention_budget_ignores_live_session_wrappers(tmp_path: Path) -> None:
     """Wrappers of live sessions — including this one and any concurrent
     foreign consumer — are active resources, not retained evidence: they
     never consume the budget."""
+    import time
+
     from conftest import (
         MAX_SESSION_WRAPPERS,
         SESSION_TEMPROOT_PREFIX,
         wrapper_retention_budget_failure,
     )
 
+    epoch = int(time.time())
     for index in range(MAX_SESSION_WRAPPERS):
-        (tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{index}").mkdir()
+        (tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{epoch + index}").mkdir()
     assert wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir) is None
 
 
@@ -519,15 +522,23 @@ def test_lifecycle_budget_refusal_prevents_admission(tmp_path: Path) -> None:
 
 
 def test_outer_session_ownership_state_is_uncontaminated() -> None:
-    """Suite-final F15 readback: after every resource test above, the
-    outer session's conftest ownership state is exactly its own wrapper —
-    recorded identity, canonical parent, generated-override flag, env
-    entry — with no nested-test contamination, so the outer green
-    session's sessionfinish releases its wrapper for real."""
+    """F15 in-process state readback: after every resource test above, the
+    outer session's conftest ownership state is coherent with its mode —
+    wrapper-managed (recorded identity, canonical parent, generated
+    override flag, env entry) or explicit-basetemp (no wrapper created) —
+    with no nested-test contamination. Post-sessionfinish filesystem
+    cleanup readback is obtained externally by the gate driver, since a
+    test running inside the active session cannot observe its own finish."""
     import conftest
 
     wrapper = conftest._session_temproot
-    assert wrapper is not None, "outer session must own a wrapper"
+    if wrapper is None:
+        # Valid explicit --basetemp mode: no owned wrapper is created,
+        # and no stale ownership fields may remain from a nested test.
+        assert conftest._session_temproot_identity is None
+        assert conftest._session_temproot_parent is None
+        assert conftest._session_temproot_generated_override is False
+        return
     observed = os.lstat(wrapper)
     assert conftest._session_temproot_identity == (observed.st_dev, observed.st_ino)
     assert conftest._session_temproot_parent == wrapper.parent
@@ -550,11 +561,14 @@ def test_retention_budget_counts_recycled_pid_wrapper(tmp_path: Path) -> None:
     )
 
     for index in range(MAX_SESSION_WRAPPERS):
-        wrapper = tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{index}"
-        wrapper.mkdir()
-        # Backdate the wrapper's mtime so the current process (started
-        # later) cannot be its original owner: simulates pid recycling.
-        os.utime(wrapper, (1_000_000, 1_000_000))
+        # Epoch token 1 predates this process's start: the live pid is a
+        # recycled pid, so these wrappers are retained evidence.
+        wrapper = tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-1"
+        if not wrapper.exists():
+            wrapper.mkdir()
+        # A distinct directory per index with the same recycled pid token.
+        other = tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-1-{index}"
+        other.mkdir()
     message = wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir)
     assert message is not None
     assert "ENVIRONMENT-ADMISSION" in message

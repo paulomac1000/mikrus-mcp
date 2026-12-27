@@ -101,11 +101,13 @@ asyncio_mode = "auto"
 # it accumulates as bounded retained evidence until the operator reclaims
 # it via the recovery procedure (see docs/ci-troubleshooting.md §5) or the
 # admission gate refuses: the conftest gate refuses to start the suite when
-# RETAINED wrappers (embedded pid no longer running) reach
-# MAX_SESSION_WRAPPERS (default 4) or when the
-# probed filesystem's free-inode floor is breached (filesystems without a
-# reported inode limit enforce the wrapper budget only; the refusal message
-# names the wrapper pattern for exact-identity operator reclamation).
+# RETAINED wrappers (embedded pid no longer its original owning process —
+# dead or recycled, determined from kernel process start time and the
+# immutable creation-epoch token) reach MAX_SESSION_WRAPPERS (default 4)
+# or when the probed filesystem's free-inode floor is breached (filesystems
+# without a reported inode limit enforce the wrapper budget only; the
+# refusal message names the wrapper pattern for exact-identity operator
+# reclamation).
 tmp_path_retention_policy = "failed"
 markers = [
   "unit: deterministic unit tests with no external I/O",

@@ -182,14 +182,18 @@ issue #56:
    green session could prune another same-UID consumer's directories.
    Every session therefore installs a repo-namespaced wrapper root
    `mikrus-mcp-pytest-<pid>-<epoch>` (created by, and owned by, that exact
-   session) as its `PYTEST_DEBUG_TEMPROOT`, unless an override or explicit
-   `--basetemp` is in play. The wrapper is removed at session finish only
+   session) as its `PYTEST_DEBUG_TEMPROOT`. An operator-provided
+   `PYTEST_DEBUG_TEMPROOT` override is respected as the wrapper's PARENT
+   (the owned wrapper is created inside it, not bypassing it); the original
+   override value is restored at release unless the operator replaced it
+   mid-session. An explicit `--basetemp` destination is different: no
+   owned wrapper is created there, and a PRE-EXISTING destination is
+   refused fail-closed (exit code 4) because pytest removes a pre-existing
+   destination at session start — always point `--basetemp` at a fresh
+   path you created. The wrapper is removed at session finish only
    when it holds no retained numbered directories and nothing unrecognized
    (unknown content, substituted symlinks and retained debug residue fail
-   the cleanup closed). Explicit `--basetemp` destinations chosen by an
-   operator follow pytest's own semantics — pytest removes a pre-existing
-   destination at session start, so always point `--basetemp` at a fresh
-   path you created.
+   the cleanup closed).
 3. A session-start admission gate (`tests/conftest.py`) refuses to start the
    suite (exit code 4, message prefixed `ENVIRONMENT-ADMISSION:`) when the
    effective temporary filesystem — an explicit `--basetemp` destination if
@@ -197,9 +201,14 @@ issue #56:
    free inodes, OR when the number of retained `mikrus-mcp-pytest-*`
    session wrappers under that root has reached the retention budget
    (`MAX_SESSION_WRAPPERS`, default 4 — pytest's default retention count
-   of 3 numbered directories plus the active session). A wrapper counts
-   as retained evidence only when its embedded pid is no longer a running
-   process; wrappers of live sessions (including concurrent foreign
+   of 3 numbered directories plus the active session).    A wrapper counts
+   as retained evidence only when its embedded pid is no longer its
+   original owning process — dead, or a recycled pid whose process started
+   after the wrapper's immutable creation-epoch token. Ownership is
+   determined from the kernel process start time and the epoch token in
+   the wrapper name, never from mutable directory timestamps; unknown or
+   unverifiable process identity counts conservatively as retained.
+   Wrappers of live owning sessions (including concurrent foreign
    consumers) never trigger the refusal. The budget bounds
    accumulation independently of inode reporting: filesystems that never
    report an inode limit (`f_files == 0`, e.g. btrfs dynamic allocation)
