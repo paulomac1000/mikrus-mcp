@@ -22,6 +22,22 @@ sys.path.insert(0, str(ROOT / "src"))
 # concurrent consumers. Deliberate, documented value; pinned by regression.
 MIN_FREE_INODES = 262_144
 
+# Issue #56 supervisor round: the inode floor observes ONE session's
+# headroom; it does not bound how many retained wrappers may accumulate on
+# filesystems that never report an inode limit (``f_files == 0``, e.g.
+# btrfs dynamic allocation). MAX_SESSION_WRAPPERS is the enforceable
+# retained-evidence budget: aligned with pytest's own default retention
+# count (3 numbered residue directories) plus the active session. Each
+# failing/interrupted session keeps exactly one wrapper as bounded
+# retained evidence; later green sessions never prune it, so accumulation
+# is exactly countable and admission refuses (exit 4) once the budget is
+# exhausted — naming the pattern for exact-identity operator reclamation.
+# The budget counts RETAINED evidence only: owned wrappers whose embedded
+# pid is no longer a running process. Live wrappers (this session and any
+# concurrent foreign consumer) are active resources and never trigger the
+# refusal.
+MAX_SESSION_WRAPPERS = 4
+
 # Issue #56 corrective round: pytest's shared per-user root
 # (``/tmp/pytest-of-<user>``) is NOT a project ownership boundary — its
 # cleanup classifies directories only by prefix, numbering and lock expiry,
@@ -143,9 +159,19 @@ def release_session_temproot() -> bool:
         return False
 
     open_fds: list[int] = []
-    symlinks: list[tuple[str, int, int, int]] = []
-    empty_dirs: list[tuple[str, int]] = []
+    # Wrapper-level symlinks: (name, container_fd, link_dev, link_ino).
+    top_symlinks: list[tuple[str, int, int, int]] = []
+    # Intermediate-level symlinks additionally carry their intermediate's
+    # basename and identity so the binding is re-verified in Phase 2
+    # before anything inside that intermediate is mutated.
+    inner_symlinks: list[tuple[str, int, int, int, str, int, int]] = []
+    # Empty intermediates: (basename, wrapper_fd, intermediate_dev,
+    # intermediate_ino) — the identity is re-verified immediately before
+    # the rmdir so a pathname swap between scan and mutation can never
+    # make the release consume a foreign replacement directory.
+    empty_intermediates: list[tuple[str, int, int, int]] = []
     mutation_error: str | None = None
+    parent_fd: int | None = None
     try:
         current = os.lstat(wrapper)
         if not stat.S_ISDIR(current.st_mode):
@@ -158,11 +184,15 @@ def release_session_temproot() -> bool:
             if (os.fstat(wrapper_fd).st_dev, os.fstat(wrapper_fd).st_ino) != identity:
                 mutation_error = f"descriptor identity mismatch at {wrapper}"
             else:
+                # Canonical parent descriptor: anchors the wrapper-binding
+                # re-verification and the final basename rmdir.
+                parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                open_fds.append(parent_fd)
                 with os.scandir(wrapper_fd) as top:
                     for entry in top:
                         if entry.name == "pytest-current" and entry.is_symlink():
                             top_stat = os.lstat(entry.name, dir_fd=wrapper_fd)
-                            symlinks.append(
+                            top_symlinks.append(
                                 (entry.name, wrapper_fd, top_stat.st_dev, top_stat.st_ino)
                             )
                             continue
@@ -190,12 +220,15 @@ def release_session_temproot() -> bool:
                             for sub in inner:
                                 if sub.name == "pytest-current" and sub.is_symlink():
                                     sub_stat = os.lstat(sub.name, dir_fd=inner_fd)
-                                    symlinks.append(
+                                    inner_symlinks.append(
                                         (
                                             sub.name,
                                             inner_fd,
                                             sub_stat.st_dev,
                                             sub_stat.st_ino,
+                                            entry.name,
+                                            entry_stat.st_dev,
+                                            entry_stat.st_ino,
                                         )
                                     )
                                     continue
@@ -210,32 +243,80 @@ def release_session_temproot() -> bool:
                                 mutation_error = f"unrecognized entry {sub.path}"
                                 break
                             else:
-                                empty_dirs.append((entry.name, wrapper_fd))
+                                empty_intermediates.append(
+                                    (
+                                        entry.name,
+                                        wrapper_fd,
+                                        entry_stat.st_dev,
+                                        entry_stat.st_ino,
+                                    )
+                                )
                         if mutation_error:
                             break
             # ---- Phase 2: mutations, each re-verified immediately before ----
+            if mutation_error is None and parent_fd is not None:
+                # Wrapper binding at mutation time, anchored via the
+                # canonical parent recorded at creation.
+                bind_stat = os.lstat(wrapper.name, dir_fd=parent_fd)
+                if (
+                    not stat.S_ISDIR(bind_stat.st_mode)
+                    or (bind_stat.st_dev, bind_stat.st_ino) != identity
+                ):
+                    mutation_error = f"wrapper substituted before mutation: {wrapper}"
             if mutation_error is None:
-                for name, parent_fd, dev, ino in symlinks:
-                    link_stat = os.lstat(name, dir_fd=parent_fd)
+                for name, container_fd, dev, ino in top_symlinks:
+                    link_stat = os.lstat(name, dir_fd=container_fd)
                     if not stat.S_ISLNK(link_stat.st_mode):
                         mutation_error = f"recognized symlink replaced by a regular entry: {name}"
                         break
                     if (link_stat.st_dev, link_stat.st_ino) != (dev, ino):
                         mutation_error = f"symlink substituted before removal: {name}"
                         break
-                    os.unlink(name, dir_fd=parent_fd)
+                    os.unlink(name, dir_fd=container_fd)
             if mutation_error is None:
-                for name, wfd in empty_dirs:
+                for (
+                    name,
+                    container_fd,
+                    dev,
+                    ino,
+                    inter_name,
+                    inter_dev,
+                    inter_ino,
+                ) in inner_symlinks:
+                    # Intermediate containment: the scanned intermediate
+                    # must still be bound at the wrapper's pathname, with
+                    # its recorded identity, before anything inside it is
+                    # mutated through the held descriptor.
+                    bind_stat = os.lstat(inter_name, dir_fd=wrapper_fd)
+                    if not stat.S_ISDIR(bind_stat.st_mode) or (
+                        bind_stat.st_dev,
+                        bind_stat.st_ino,
+                    ) != (inter_dev, inter_ino):
+                        mutation_error = (
+                            f"intermediate binding changed before mutation: {inter_name}"
+                        )
+                        break
+                    link_stat = os.lstat(name, dir_fd=container_fd)
+                    if not stat.S_ISLNK(link_stat.st_mode):
+                        mutation_error = f"recognized symlink replaced by a regular entry: {name}"
+                        break
+                    if (link_stat.st_dev, link_stat.st_ino) != (dev, ino):
+                        mutation_error = f"symlink substituted before removal: {name}"
+                        break
+                    os.unlink(name, dir_fd=container_fd)
+            if mutation_error is None:
+                for name, wfd, dev, ino in empty_intermediates:
                     current_stat = os.lstat(name, dir_fd=wfd)
                     if not stat.S_ISDIR(current_stat.st_mode):
                         mutation_error = f"intermediate substituted before removal: {name}"
                         break
+                    if (current_stat.st_dev, current_stat.st_ino) != (dev, ino):
+                        mutation_error = f"intermediate identity changed before removal: {name}"
+                        break
                     os.rmdir(name, dir_fd=wfd)
-            if mutation_error is None:
+            if mutation_error is None and parent_fd is not None:
                 # Final wrapper removal: anchored via the canonical parent
                 # recorded at creation, using the wrapper's BASENAME.
-                parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                open_fds.append(parent_fd)
                 final_stat = os.lstat(wrapper.name, dir_fd=parent_fd)
                 if (
                     not stat.S_ISDIR(final_stat.st_mode)
@@ -268,12 +349,15 @@ def release_session_temproot() -> bool:
     _session_temproot_identity = None
     _session_temproot_parent = None
     if _session_temproot_generated_override:
-        if _session_original_temproot is not None:
-            os.environ["PYTEST_DEBUG_TEMPROOT"] = _session_original_temproot
-        elif os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(wrapper):
-            os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
+        # Restore only what this session itself set: an operator who
+        # changed PYTEST_DEBUG_TEMPROOT mid-session keeps their new value.
+        if os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(wrapper):
+            if _session_original_temproot is not None:
+                os.environ["PYTEST_DEBUG_TEMPROOT"] = _session_original_temproot
+            else:
+                os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
         _session_temproot_generated_override = False
-        _session_original_temproot = None
+    _session_original_temproot = None
     return True
 
 
@@ -353,6 +437,97 @@ def inode_admission_failure(
     return None
 
 
+def _pid_owns_wrapper(pid: int, wrapper: Path) -> bool:
+    """True when ``pid`` is alive AND started no later than the wrapper's
+    creation — i.e. it is the session that created the wrapper, not a
+    later process that inherited a recycled pid. A recycled pid must not
+    silently exclude a retained wrapper from the budget.
+    """
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text()
+        starttime_ticks = int(stat_text.rsplit(") ", 1)[1].split()[19])  # field 22
+        btime: int | None = None
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                btime = int(line.split()[1])
+                break
+        if btime is None:
+            return Path(f"/proc/{pid}").exists()
+        proc_start = btime + starttime_ticks / os.sysconf("SC_CLK_TCK")
+        return proc_start <= os.lstat(wrapper).st_mtime + 1.0
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def wrapper_retention_budget_failure(
+    root: Path,
+    *,
+    budget: int = MAX_SESSION_WRAPPERS,
+    listdir_fn: Callable[[str], list[str]] = os.listdir,
+    pid_alive_fn: Callable[[int, Path], bool] = _pid_owns_wrapper,
+) -> str | None:
+    """Return a refusal message when the number of RETAINED owned
+    wrappers under ``root`` has reached the retention budget, else
+    ``None``.
+
+    A wrapper counts toward the budget only when it is real retained
+    evidence: a directory with the repo namespace prefix whose embedded
+    pid is no longer the original owning process (dead, or a recycled
+    pid belonging to a process started after the wrapper was created).
+    Wrappers of live owning sessions (including this one and any
+    concurrent foreign consumer) are active resources, not retained
+    evidence, and never trigger the refusal. Names without a parseable
+    pid count conservatively as retained. Symlinks never count. The
+    check is read-only: it never deletes or modifies anything. An
+    unenumerable root refuses fail-closed. This budget bounds
+    accumulation independently of inode reporting — on filesystems
+    without a reported inode limit the floor in
+    :func:`inode_admission_failure` cannot fire, but this budget always
+    applies.
+    """
+    try:
+        names = listdir_fn(str(root))
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        return (
+            "ENVIRONMENT-ADMISSION: cannot enumerate retained session "
+            f"wrappers under {root} ({error}); refusing to start "
+            "fail-closed. This is an environment precondition failure, "
+            "not a product test failure."
+        )
+    accumulated = 0
+    for name in names:
+        if not name.startswith(SESSION_TEMPROOT_PREFIX):
+            continue
+        candidate = root / name
+        if not (candidate.is_dir() and not candidate.is_symlink()):
+            continue
+        digits = name[len(SESSION_TEMPROOT_PREFIX) :].split("-", 1)[0]
+        if digits.isdigit():
+            try:
+                if pid_alive_fn(int(digits), candidate):
+                    continue  # live owning session: active, not retained
+            except (OSError, ValueError, OverflowError):
+                pass  # unobservable pid: count conservatively
+        accumulated += 1
+    if accumulated >= budget:
+        return (
+            f"ENVIRONMENT-ADMISSION: {accumulated} retained "
+            f"{SESSION_TEMPROOT_PREFIX}* session wrappers (embedded pid "
+            "no longer running) under "
+            f"{root} reached the retention budget ({budget}); "
+            "failing/interrupted sessions keep their wrapper as bounded "
+            "retained evidence and later green sessions do not prune it. "
+            "Release wrappers you own per docs/ci-troubleshooting.md "
+            "section 5 (exact-identity verification), or run on a "
+            "filesystem with a reported inode limit and more headroom. "
+            "This is an environment precondition failure, not a product "
+            "test failure."
+        )
+    return None
+
+
 def _admission_refusal(config: pytest.Config) -> str | None:
     """Admission decision for this session: an explicit ``--basetemp``
     always takes precedence over the default temporary root. Filesystem
@@ -360,6 +535,19 @@ def _admission_refusal(config: pytest.Config) -> str | None:
     destination) refuse fail-closed with the environment classification
     instead of surfacing as unclassified infrastructure errors."""
     try:
+        explicit = getattr(config.option, "basetemp", None)
+        if explicit:
+            destination = Path(os.path.abspath(str(explicit)))
+            if os.path.lexists(destination):
+                return (
+                    "ENVIRONMENT-ADMISSION: explicit --basetemp destination "
+                    f"{destination} already exists and is not repository-owned; "
+                    "pytest removes a pre-existing destination at session "
+                    "start, so point --basetemp at a fresh path you created. "
+                    "Refusing fail-closed to avoid deleting a non-owned "
+                    "destination. This is an environment precondition "
+                    "failure, not a product test failure."
+                )
         probe = _explicit_basetemp_filesystem(config)
         if probe is None:
             probe = _session_basetemp_filesystem()
@@ -371,8 +559,12 @@ def _admission_refusal(config: pytest.Config) -> str | None:
             "not a product test failure."
         )
     # Looked up at call time so deterministic fault injection (a
-    # monkeypatched os.statvfs) reaches the admission decision in-process.
-    return inode_admission_failure(probe, statvfs_fn=os.statvfs)
+    # monkeypatched os.statvfs / os.listdir) reaches the admission
+    # decision in-process.
+    inode_refusal = inode_admission_failure(probe, statvfs_fn=os.statvfs)
+    if inode_refusal is not None:
+        return inode_refusal
+    return wrapper_retention_budget_failure(probe, listdir_fn=os.listdir)
 
 
 def pytest_configure(config: pytest.Config) -> None:

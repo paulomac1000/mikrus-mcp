@@ -151,8 +151,10 @@ Temporary filesystems used for `/tmp` are often tmpfs with a fixed inode
 budget (commonly ~1M), so inodes — not bytes — are the binding limit. The
 pytest default `tmp_path_retention_policy` (`"all"`) keeps the last 3
 sessions' directories, multiplying one session's footprint threefold
-(~500k inodes steady state), and directories from interrupted runs persist
-until pruned by a later session finish.
+(~500k inodes steady state), and each owned wrapper left by a failing or
+interrupted run persists as bounded retained evidence until it is
+reclaimed exactly per the recovery procedure below — later green
+sessions never prune another session's wrapper.
 
 **Verified mitigation.** Three standard-mechanism controls shipped with
 issue #56:
@@ -168,8 +170,10 @@ issue #56:
    residue (`tmp_path_retention_count` default 3 is a pruning target, not
    an absolute bound; directories with live lock files are protected for 3
    days against concurrent sessions); a killed or crashed session leaves
-   one numbered directory that persists until a later non-green session
-   advances retention or it is removed manually. Cleanup does not rely on
+   one numbered directory that persists inside that session's owned
+   wrapper — the wrapper is retained as bounded evidence and is reclaimed
+   only by the exact-identity procedure below (later green sessions do
+   not prune it). Cleanup does not rely on
    `finally` blocks, so crashes never make retention worse than the default
    policy. Fixture corpus sizes and all assertions are unchanged.
 2. Owned-session isolation (`tests/conftest.py`): pytest's shared
@@ -190,13 +194,26 @@ issue #56:
    suite (exit code 4, message prefixed `ENVIRONMENT-ADMISSION:`) when the
    effective temporary filesystem — an explicit `--basetemp` destination if
    given, otherwise the default temporary root — has fewer than 262,144
-   free inodes: classifying an insufficient-environment condition as a
-   distinct precondition failure instead of a misleading product test
-   failure. The gate performs no cleanup and never deletes or modifies
-   existing resources; its filesystem observation is a `statvfs` call
+   free inodes, OR when the number of retained `mikrus-mcp-pytest-*`
+   session wrappers under that root has reached the retention budget
+   (`MAX_SESSION_WRAPPERS`, default 4 — pytest's default retention count
+   of 3 numbered directories plus the active session). A wrapper counts
+   as retained evidence only when its embedded pid is no longer a running
+   process; wrappers of live sessions (including concurrent foreign
+   consumers) never trigger the refusal. The budget bounds
+   accumulation independently of inode reporting: filesystems that never
+   report an inode limit (`f_files == 0`, e.g. btrfs dynamic allocation)
+   pass the inode floor but still enforce the wrapper budget, so
+   retained-evidence growth stays finite there. The gate performs no
+   cleanup and never deletes or modifies
+   existing resources; its filesystem observations are a `statvfs` call
+   and a read-only directory listing
    (plus Python's standard one-time temporary-directory discovery, which
-   may create a transient probe file). Unreadable filesystems refuse
-   fail-closed. The gate is an admission-time observation, not a
+   may create a transient probe file). Unreadable or unenumerable
+   filesystems refuse
+   fail-closed. Both checks classify an insufficient-environment condition
+   as a distinct precondition failure instead of a misleading product
+   test failure. The gate is an admission-time observation, not a
    reservation: concurrent consumers can still exhaust the filesystem
    mid-run.
 4. Regression tests (`tests/unit/test_test_resources.py` and

@@ -236,24 +236,42 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
     """SIGINT, SIGTERM and SIGKILL all leave the residue confined inside the
     owned wrapper (never in the shared root); owner-side external recovery
     afterwards reclaims exactly that pid-bound wrapper with an independent
-    readback while a concurrent foreign wrapper survives."""
+    readback while a concurrent foreign wrapper survives.
+
+    A bounded diagnostic receipt (``signal-receipt.json`` in the disposable
+    tmp_path) records the exact child/Popen identity, readiness handshake,
+    liveness immediately before delivery, the exact signal sent, the exit
+    disposition, and whether this test's own teardown performed a kill —
+    so an unexpected termination can be classified without guessing.
+    """
+    import json
+
     foreign_wrapper = _WRAPPER_BASE / f"{SESSION_TEMPROOT_PREFIX}777776-{uuid.uuid4().hex[:8]}"
     foreign_wrapper.mkdir(parents=True)
     pidfile = tmp_path / "child.pid"
+    child_log = tmp_path / "child-output.log"
+    receipt_path = tmp_path / "signal-receipt.json"
     live_test = _write_live_probe(
         "test_iss56_sleep_probe.py",
         _probe_body(pidfile, "    time.sleep(30)\n"),
     )
     process: subprocess.Popen[bytes] | None = None
     child_pid: int | None = None
+    receipt: dict[str, object] = {
+        "signal": sig.name,
+        "signal_number": int(sig),
+        "foreign_wrapper": foreign_wrapper.name,
+    }
     try:
-        process = subprocess.Popen(  # noqa: S603
-            [sys.executable, "-m", "pytest", "-q", str(live_test), "-p", "no:cacheprovider"],
-            cwd=str(REPO_ROOT),
-            env=dict(os.environ),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        with child_log.open("wb") as sink:
+            process = subprocess.Popen(  # noqa: S603
+                [sys.executable, "-m", "pytest", "-q", str(live_test), "-p", "no:cacheprovider"],
+                cwd=str(REPO_ROOT),
+                env=dict(os.environ),
+                stdout=sink,
+                stderr=subprocess.STDOUT,
+            )
+        receipt["popen_pid"] = process.pid
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             try:
@@ -262,7 +280,15 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
             except (OSError, ValueError):
                 time.sleep(0.2)
         assert child_pid is not None, "child pid never recorded"
-        # Wait until the probe actually entered its body.
+        receipt["child_pid"] = child_pid
+        # Exact process identity: the probe records os.getpid() of the
+        # pytest child itself, so it must equal the Popen pid (no
+        # intermediate wrapper process).
+        assert child_pid == process.pid, (
+            f"pid mismatch: probe recorded {child_pid}, Popen spawned {process.pid}"
+        )
+        # Readiness handshake: the probe entered its body (started marker
+        # inside its own pid-bound wrapper) and the process is still alive.
         deadline = time.monotonic() + 30
         started = False
         while time.monotonic() < deadline:
@@ -271,34 +297,56 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
                 started = True
                 break
             time.sleep(0.2)
-        assert started, "probe never reached its body"
+        assert started, (
+            "probe never reached its body; child output: "
+            f"{child_log.read_text(errors='replace')[-800:]}"
+        )
+        receipt["started_marker"] = True
+        assert process.poll() is None, "child exited before signal delivery"
+        os.kill(child_pid, 0)  # raises ProcessLookupError if already gone
+        receipt["poll_before_signal"] = None
+        receipt["liveness_before_signal"] = True
+        receipt["signal_delivered"] = sig.name
         process.send_signal(sig)
         process.wait(timeout=120)
+        receipt["returncode"] = process.returncode
+        receipt["child_output_tail"] = child_log.read_text(errors="replace")[-600:]
+        receipt["foreign_wrapper_survived"] = foreign_wrapper.is_dir()
+        assert foreign_wrapper.is_dir(), "concurrent foreign wrapper must survive"
     finally:
+        # Record whether this test's own teardown had to kill a still-running
+        # child — a teardown kill is NEVER counted as a positive signal result.
+        receipt["teardown_kill_used"] = bool(process is not None and process.poll() is None)
         if process is not None and process.poll() is None:
             process.kill()
             process.wait(timeout=30)
         live_test.unlink(missing_ok=True)
+        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True))
+        # Leak guard for refused-release / early-failure paths only.
+        shutil.rmtree(foreign_wrapper, ignore_errors=True)
 
-    # Verify the child was actually running when the signal arrived
-    # (the polling loop above already confirmed the started marker exists
-    # inside the child's owned tmp via the wrapper glob).
-    assert child_pid > 0
-    # Verify the child was alive when the signal arrived: the started
-    # marker exists in the child's owned tmp (confirmed by the polling
-    # loop that detected the wrapper + marker before sending the signal).
-    assert child_pid > 0
-    assert process.returncode != 0, "interrupted session must not report success"
-    if sig == signal.SIGKILL:
-        assert process.returncode in (-9, 137), (
-            f"SIGKILL should produce signal-kill exit, got {process.returncode}"
-        )
+    # The exit must carry the signal's disposition, not merely "non-zero":
+    # SIGKILL/SIGTERM kill the un-handling process (negative returncode,
+    # or 128+N where a shell-like wrapper reports it); pytest handles
+    # SIGINT itself and exits with its interrupt code 2.
+    expected_disposition: tuple[int, ...] = {
+        signal.SIGINT: (2, -2, 130),
+        signal.SIGTERM: (-15, 143),
+        signal.SIGKILL: (-9, 137),
+    }[sig]
+    assert not receipt["teardown_kill_used"], "teardown kill is not a signal result"
+    assert process.returncode in expected_disposition, (
+        f"{sig.name} must produce disposition {expected_disposition}, "
+        f"got {process.returncode}; receipt={receipt_path}"
+    )
     wrappers = _wrapper_glob(child_pid)
     assert len(wrappers) == 1, f"residue must be confined to one owned wrapper: {wrappers}"
     wrapper = wrappers[0]
     numbered = list(wrapper.glob("pytest-of-*/pytest-*"))
     assert numbered, "numbered residue retained in owned wrapper"
-    assert foreign_wrapper.is_dir(), "concurrent foreign wrapper must survive"
+    assert receipt["foreign_wrapper_survived"] is True, (
+        "concurrent foreign wrapper must survive through signal delivery"
+    )
     # Nothing leaked into the shared per-user root.
     shared_now = _shared_numbered_root()
     if shared_now.exists():
@@ -308,39 +356,60 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
     # Owner-side external recovery of the exactly identified owned wrapper.
     shutil.rmtree(wrapper)
     assert _wrapper_glob(child_pid) == []
-    shutil.rmtree(foreign_wrapper)
 
 
 # --- release decision unit tests (foreign / unknown / substitution) --------
 
 
-def _adopt_wrapper(sandbox: Path) -> tuple[Path, tuple, dict[str, str]]:
+def _adopt_wrapper(
+    sandbox: Path, *, parent: Path | None = None
+) -> tuple[Path, tuple, dict[str, str]]:
     """Create an owned wrapper through the real mechanism. Returns the
-    wrapper, the outer session's globals to restore afterwards, and a
-    snapshot of the environment to restore."""
+    wrapper, the outer session's FULL ownership state to restore
+    afterwards, and a snapshot of the environment to restore. With
+    ``parent`` the wrapper is created inside that disposable directory
+    (the operator-override path), keeping rename-based scenarios on a
+    single filesystem."""
     import conftest
 
     saved = (
         conftest._session_temproot,
         conftest._session_temproot_identity,
         conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
     )
     saved_env = dict(os.environ)
-    os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
+    if parent is not None:
+        parent.mkdir(parents=True, exist_ok=True)
+        os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    else:
+        os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
     conftest._session_temproot = None
     conftest._session_temproot_identity = None
     conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
     wrapper = install_session_temproot()
     assert wrapper is not None and wrapper.exists()
     return wrapper, saved, saved_env
 
 
 def _restore_wrapper_state(saved: tuple, saved_env: dict[str, str], wrapper: Path) -> None:
+    """Restore the outer session's FULL ownership state — all five
+    conftest globals plus the environment — so the outer session's own
+    release at sessionfinish anchors to its canonical parent. The wrapper
+    reclaim here is a leak guard for refused releases only; success-path
+    tests assert their own release readback before reaching it."""
     import conftest
 
-    conftest._session_temproot = saved[0]
-    conftest._session_temproot_identity = saved[1]
-    conftest._session_temproot_generated_override = saved[2]
+    (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    ) = saved
     os.environ.clear()
     os.environ.update(saved_env)
     if os.path.lexists(wrapper):  # orphaned by a refused release: reclaim
@@ -434,24 +503,41 @@ def test_release_refuses_symlink_substitution(tmp_path: Path) -> None:
 
 
 def test_release_refuses_directory_substitution(tmp_path: Path) -> None:
-    """A wrapper path replaced by a recreated ordinary directory with
-    foreign content fails the cleanup closed: the recorded (device, inode)
-    identity no longer matches, so nothing is mutated."""
-    wrapper, saved, saved_env = _adopt_wrapper(tmp_path)
+    """A wrapper path replaced by a recreated ordinary directory with a
+    fresh inode fails the cleanup closed. Both pathnames live inside one
+    disposable sandbox directory (no cross-filesystem rename), the
+    original inode is preserved by a rename to a sibling, the replacement
+    sits exactly at the original pathname, and the refusal is
+    identity-caused: the expected pathname exists while nothing is
+    consumed."""
+    sandbox = tmp_path / "substitution-root"
+    wrapper, saved, saved_env = _adopt_wrapper(tmp_path, parent=sandbox)
     try:
-        # Preserve the original inode by renaming the wrapper away first
-        renamed = tmp_path / f"{wrapper.name}-renamed"
-        wrapper.rename(renamed)
-        # Create an empty replacement at the original pathname
-        substitute = tmp_path / wrapper.name
-        substitute.mkdir()
-        # The identity mismatch (different inode) must cause refusal
+        original_stat = os.lstat(wrapper)
+        kept = sandbox / f"{wrapper.name}-kept"
+        wrapper.rename(kept)  # sibling rename: same directory, same fs
+        replacement = sandbox / wrapper.name
+        replacement.mkdir()
+        replacement_stat = os.lstat(replacement)
+        assert (replacement_stat.st_dev, replacement_stat.st_ino) != (
+            original_stat.st_dev,
+            original_stat.st_ino,
+        ), "replacement must carry a distinct filesystem identity"
         assert release_session_temproot() is False
-        # Original (renamed) directory survives
-        assert renamed.exists()
-        # Replacement (empty) directory survives (not consumed)
+        # Identity-caused refusal: the expected pathname exists, the
+        # original survives at its sibling name with its ORIGINAL inode,
+        # and the foreign replacement was NOT consumed (identity-free
+        # code would have rmdir'd it as the wrapper).
+        assert replacement.is_dir()
+        assert kept.is_dir()
+        kept_stat = os.lstat(kept)
+        assert (kept_stat.st_dev, kept_stat.st_ino) == (
+            original_stat.st_dev,
+            original_stat.st_ino,
+        )
     finally:
         _restore_wrapper_state(saved, saved_env, wrapper)
+        shutil.rmtree(sandbox, ignore_errors=True)
 
 
 def test_release_refuses_retained_numbered_residue(tmp_path: Path) -> None:
@@ -484,7 +570,10 @@ def test_release_removes_own_wrapper_with_readback(tmp_path: Path) -> None:
 def test_install_respects_existing_override(tmp_path: Path) -> None:
     """An operator-provided PYTEST_DEBUG_TEMPROOT receives a repo-namespaced
     owned wrapper inside itself (the override path is the parent, not
-    bypassed). The override env value is updated to point at the wrapper."""
+    bypassed). The lifecycle completes with a REAL release: the wrapper is
+    removed (independent readback) and the operator's override value is
+    restored. An install failure must not mask itself through an unbound
+    variable, and no teardown-only cleanup may hide a failed release."""
     import conftest
 
     override = tmp_path / "operator-override"
@@ -493,24 +582,40 @@ def test_install_respects_existing_override(tmp_path: Path) -> None:
         conftest._session_temproot,
         conftest._session_temproot_identity,
         conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
     )
     saved_env = dict(os.environ)
     conftest._session_temproot = None
     conftest._session_temproot_identity = None
     conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(override)
+    wrapper = None
     try:
         wrapper = install_session_temproot()
         assert wrapper is not None and wrapper.exists()
         assert wrapper.parent == override
         assert os.environ["PYTEST_DEBUG_TEMPROOT"] == str(wrapper)
+        # Real release + independent readback: this session replaced the
+        # operator's env value with the wrapper path, so release must
+        # hand the override value back.
+        assert release_session_temproot() is True
+        assert not os.path.lexists(wrapper)
+        assert os.environ["PYTEST_DEBUG_TEMPROOT"] == str(override)
     finally:
-        conftest._session_temproot = saved[0]
-        conftest._session_temproot_identity = saved[1]
-        conftest._session_temproot_generated_override = saved[2]
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
         os.environ.clear()
         os.environ.update(saved_env)
-        if wrapper and wrapper.exists():
+        if wrapper is not None and os.path.lexists(wrapper):
+            # Leak guard only — reached only if the release above failed.
             shutil.rmtree(wrapper, ignore_errors=True)
 
 
@@ -525,6 +630,10 @@ def test_release_restores_environment_and_allows_reinstall(tmp_path: Path) -> No
 
         assert conftest._session_temproot is None
         assert conftest._session_temproot_identity is None
+        # Producer/consumer coherence: parent and original-override
+        # ownership fields reset with the rest of the state.
+        assert conftest._session_temproot_parent is None
+        assert conftest._session_original_temproot is None
         assert "PYTEST_DEBUG_TEMPROOT" not in os.environ
         # Repeated in-process session: a fresh owned wrapper is established.
         second = install_session_temproot()
@@ -568,3 +677,90 @@ def test_explicit_basetemp_session_skips_wrapper_creation(
 
 
 # --- F13: lifecycle regressions (env restore, driver self-cleanup) --------
+
+
+# --- F06 negative controls + F07 accumulation ------------------------------
+
+
+def test_plain_assertion_failure_does_not_pass_signal_acceptance(
+    tmp_path: Path, clean_session_env: None
+) -> None:
+    """Negative control for the interrupted-session acceptance: an
+    ordinary assertion failure inside the probe must NOT satisfy the
+    contract — its exit is pytest's own failure code (never a signal
+    disposition), and its retained residue stays confined to exactly one
+    owned wrapper, reclaimed afterwards by exact pid-bound identity."""
+    pidfile = tmp_path / "child.pid"
+    live_test = _write_live_probe(
+        "test_iss56_fail_probe.py",
+        _probe_body(pidfile, "    assert False, 'ordinary failure'\n"),
+    )
+    try:
+        done = _run_real_suite(live_test)
+        assert done.returncode == 1, done.stdout[-500:] + done.stderr[-200:]
+        # A plain failure must never look like a signal disposition.
+        assert done.returncode not in (2, -2, 130, -9, 137, -15, 143)
+        child_pid = _read_child_pid(pidfile)
+        wrappers = _wrapper_glob(child_pid)
+        assert len(wrappers) == 1, f"residue must stay confined: {wrappers}"
+        shutil.rmtree(wrappers[0])
+        assert _wrapper_glob(child_pid) == []
+    finally:
+        live_test.unlink(missing_ok=True)
+
+
+def test_startup_failure_does_not_pass_signal_acceptance(
+    tmp_path: Path, clean_session_env: None
+) -> None:
+    """Negative control: a probe that cannot even start (SystemExit at
+    collection) fails the run with its own deterministic code — no signal
+    disposition, no pid recorded, no owned wrapper created."""
+    pidfile = tmp_path / "child.pid"
+    live_test = _write_live_probe(
+        "test_iss56_broken_probe.py",
+        "raise SystemExit(7)\n",
+    )
+    try:
+        done = _run_real_suite(live_test)
+        # SystemExit raised at collection surfaces as pytest's
+        # INTERNALERROR path (exit code 3), never as a signal disposition.
+        assert done.returncode == 3, done.stdout[-500:] + done.stderr[-200:]
+        assert "INTERNALERROR" in done.stdout + done.stderr
+        assert done.returncode not in (-2, -9, -15, 130, 137, 143)
+        assert "ENVIRONMENT-ADMISSION" not in done.stderr
+        assert not pidfile.exists()
+    finally:
+        live_test.unlink(missing_ok=True)
+
+
+def test_consecutive_failing_runs_accumulate_bounded_residue(
+    tmp_path: Path, clean_session_env: None
+) -> None:
+    """F07: consecutive failing/interrupted runs each retain exactly one
+    owned wrapper (bounded retained evidence per run); the accumulation
+    is exactly countable — the enforceable budget signal the admission
+    gate refuses on. Owner-side recovery reclaims each wrapper by its
+    exact pid-bound identity."""
+    pids: list[int] = []
+    wrappers: list[Path] = []
+    for index in range(2):
+        pidfile = tmp_path / f"child-{index}.pid"
+        live_test = _write_live_probe(
+            f"test_iss56_fail_accum_{index}.py",
+            _probe_body(pidfile, "    assert False, 'failing run'\n"),
+        )
+        try:
+            done = _run_real_suite(live_test)
+            assert done.returncode == 1
+            pid = _read_child_pid(pidfile)
+            pids.append(pid)
+            wrappers.append(_single_owned_wrapper(pid))
+        finally:
+            live_test.unlink(missing_ok=True)
+    names = {w.name for w in wrappers}
+    assert len(names) == 2, f"each failing run retains its own wrapper: {names}"
+    # Owner-side recovery of exactly these pid-bound wrappers.
+    for wrapper in wrappers:
+        shutil.rmtree(wrapper)
+    for pid in pids:
+        assert _wrapper_glob(pid) == []

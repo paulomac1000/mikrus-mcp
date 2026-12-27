@@ -19,6 +19,7 @@ ENOSPC.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -138,7 +139,7 @@ class _RecordingFake:
         return os.statvfs_result(self.exact_paths.get(os.path.abspath(path), self.default))
 
 sys.path.insert(0, {tests_dir!r})
-from conftest import pytest_configure  # noqa: E402
+from conftest import pytest_configure, release_session_temproot  # noqa: E402
 
 fake = _RecordingFake({exact_paths!r}, {default!r})
 os.statvfs = fake
@@ -174,6 +175,11 @@ except _pytest.outcomes.Exit as stop:
     sys.exit(stop.returncode if isinstance(stop.returncode, int) else 1)
 print("ADMITTED")
 print("PROBED", " ".join(fake.probed))
+# F13 lifecycle: a driver that ran the real configure hook created its
+# own wrapper — it must release it (independent readback) or every
+# admitted probe leaks one retained wrapper.
+if not {collectonly!r} and {basetemp!r} is None:
+    print("WRAPPER_RELEASED", release_session_temproot())
 """
 
 
@@ -235,7 +241,11 @@ def test_lifecycle_refusal_prevents_admission(tmp_path: Path) -> None:
 
 
 def test_lifecycle_admission_with_headroom(tmp_path: Path) -> None:
-    """A healthy filesystem must admit the session (no false refusal)."""
+    """A healthy filesystem must admit the session (no false refusal).
+    The probe temproot is a fresh disposable root: the wrapper budget
+    counts only this root's wrappers, so historical accumulation on the
+    host's shared temporary root cannot mask the admission semantics
+    under test."""
     ample = _statvfs(f_files=1_048_576, f_favail=MIN_FREE_INODES)
     done = _run_gate_probe(
         collectonly=False,
@@ -243,9 +253,12 @@ def test_lifecycle_admission_with_headroom(tmp_path: Path) -> None:
         cwd=str(tmp_path),
         exact_paths={},
         default=ample,
+        temproot=str(tmp_path / "probe-root"),
     )
     assert done.returncode == 0
     assert "ADMITTED" in done.stdout
+    # F13: the admitted probe driver released its own wrapper.
+    assert "WRAPPER_RELEASED True" in done.stdout
 
 
 def test_lifecycle_collect_only_bypasses_admission(tmp_path: Path) -> None:
@@ -378,3 +391,197 @@ def test_lifecycle_end_to_end_real_pytest_session() -> None:
     assert done.returncode == 4
     assert "ENVIRONMENT-ADMISSION:" in done.stderr
     assert "passed" not in done.stdout  # no test executed
+
+
+# --- F07: enforceable wrapper retention budget ------------------------------
+
+
+def test_retention_budget_constant_is_the_documented_value() -> None:
+    """The enforceable retained-evidence budget: pytest's default
+    retention count (3) plus the active session. Silently lowering it
+    would reclaim evidence too aggressively; raising it would weaken the
+    bound on filesystems that never report an inode limit."""
+    from conftest import MAX_SESSION_WRAPPERS
+
+    assert MAX_SESSION_WRAPPERS == 4
+
+
+def test_retention_budget_refuses_at_exhaustion(tmp_path: Path) -> None:
+    """At the budget the admission decision refuses with the environment
+    classification, naming the wrapper pattern; one below the budget
+    passes. The budget counts RETAINED evidence — dead-pid wrappers —
+    and is independent of the inode floor."""
+    from conftest import (
+        MAX_SESSION_WRAPPERS,
+        SESSION_TEMPROOT_PREFIX,
+        wrapper_retention_budget_failure,
+    )
+
+    for index in range(MAX_SESSION_WRAPPERS):
+        (tmp_path / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
+    message = wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir)
+    assert message is not None
+    assert "ENVIRONMENT-ADMISSION" in message
+    assert "retention budget" in message
+    shutil.rmtree(tmp_path / f"{SESSION_TEMPROOT_PREFIX}424242-0")
+    assert wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir) is None
+
+
+def test_retention_budget_ignores_live_session_wrappers(tmp_path: Path) -> None:
+    """Wrappers of live sessions — including this one and any concurrent
+    foreign consumer — are active resources, not retained evidence: they
+    never consume the budget."""
+    from conftest import (
+        MAX_SESSION_WRAPPERS,
+        SESSION_TEMPROOT_PREFIX,
+        wrapper_retention_budget_failure,
+    )
+
+    for index in range(MAX_SESSION_WRAPPERS):
+        (tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{index}").mkdir()
+    assert wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir) is None
+
+
+def test_retention_budget_counts_only_real_directories(tmp_path: Path) -> None:
+    """Foreign content, prefix-named plain files, and symlinks are never
+    owned wrappers and never consume the budget."""
+    from conftest import (
+        SESSION_TEMPROOT_PREFIX,
+        wrapper_retention_budget_failure,
+    )
+
+    (tmp_path / "pytest-of-someone").mkdir()
+    (tmp_path / f"{SESSION_TEMPROOT_PREFIX}999-1").write_text("file, not dir")
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (tmp_path / f"{SESSION_TEMPROOT_PREFIX}999-2").symlink_to(target)
+    assert wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir) is None
+
+
+def test_retention_budget_fails_closed_on_listdir_error(tmp_path: Path) -> None:
+    """An unenumerable root refuses fail-closed with the environment
+    classification (admission never proceeds on unknown state)."""
+    from conftest import wrapper_retention_budget_failure
+
+    def broken(path: str) -> list[str]:
+        raise OSError(13, "permission denied")
+
+    message = wrapper_retention_budget_failure(tmp_path, listdir_fn=broken)
+    assert message is not None
+    assert "ENVIRONMENT-ADMISSION" in message
+    assert "cannot enumerate" in message
+
+
+def test_retention_budget_handles_missing_root(tmp_path: Path) -> None:
+    """A not-yet-existing root has zero accumulated wrappers."""
+    from conftest import wrapper_retention_budget_failure
+
+    assert (
+        wrapper_retention_budget_failure(tmp_path / "does-not-exist", listdir_fn=os.listdir) is None
+    )
+
+
+def test_lifecycle_budget_refusal_prevents_admission(tmp_path: Path) -> None:
+    """Full lifecycle: retention-budget exhaustion refuses admission
+    (exit 4) even with ample inode headroom — the budget bounds retained
+    wrappers independently of inode reporting. The sandbox wrappers are
+    created by this test process and reclaimed by exact name."""
+    from conftest import MAX_SESSION_WRAPPERS, SESSION_TEMPROOT_PREFIX
+
+    root = tmp_path / "budget-root"
+    root.mkdir()
+    created = [
+        root / f"{SESSION_TEMPROOT_PREFIX}424242-{index}" for index in range(MAX_SESSION_WRAPPERS)
+    ]
+    try:
+        for wrapper in created:
+            wrapper.mkdir()
+        ample = _statvfs(f_files=1_048_576, f_favail=MIN_FREE_INODES)
+        done = _run_gate_probe(
+            collectonly=False,
+            basetemp=None,
+            cwd=str(tmp_path),
+            exact_paths={},
+            default=ample,
+            temproot=str(root),
+        )
+        assert done.returncode == 4
+        assert "REFUSED ENVIRONMENT-ADMISSION" in done.stdout
+        assert "retention budget" in done.stdout
+        assert "ADMITTED" not in done.stdout
+    finally:
+        for wrapper in created:
+            shutil.rmtree(wrapper, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+# --- F15: suite-final outer-session state readback --------------------------
+
+
+def test_outer_session_ownership_state_is_uncontaminated() -> None:
+    """Suite-final F15 readback: after every resource test above, the
+    outer session's conftest ownership state is exactly its own wrapper —
+    recorded identity, canonical parent, generated-override flag, env
+    entry — with no nested-test contamination, so the outer green
+    session's sessionfinish releases its wrapper for real."""
+    import conftest
+
+    wrapper = conftest._session_temproot
+    assert wrapper is not None, "outer session must own a wrapper"
+    observed = os.lstat(wrapper)
+    assert conftest._session_temproot_identity == (observed.st_dev, observed.st_ino)
+    assert conftest._session_temproot_parent == wrapper.parent
+    assert conftest._session_temproot_generated_override is True
+    assert os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(wrapper)
+
+
+# --- F07 PID reuse + F08 explicit basetemp fail-closed ---------------------
+
+
+def test_retention_budget_counts_recycled_pid_wrapper(tmp_path: Path) -> None:
+    """A wrapper whose embedded pid is currently alive but started AFTER
+    the wrapper was created (pid reuse) is still retained evidence and
+    must consume the budget — a recycled pid must not silently exclude
+    retained wrappers from the bound."""
+    from conftest import (
+        MAX_SESSION_WRAPPERS,
+        SESSION_TEMPROOT_PREFIX,
+        wrapper_retention_budget_failure,
+    )
+
+    for index in range(MAX_SESSION_WRAPPERS):
+        wrapper = tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{index}"
+        wrapper.mkdir()
+        # Backdate the wrapper's mtime so the current process (started
+        # later) cannot be its original owner: simulates pid recycling.
+        os.utime(wrapper, (1_000_000, 1_000_000))
+    message = wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir)
+    assert message is not None
+    assert "ENVIRONMENT-ADMISSION" in message
+    assert "retention budget" in message
+
+
+def test_lifecycle_existing_explicit_basetemp_refuses_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """F08: an explicit --basetemp pointing at a pre-existing, non-owned
+    destination refuses fail-closed (exit 4) instead of allowing pytest
+    to delete it; the foreign content survives our admission check."""
+    destination = tmp_path / "pre-existing-foreign"
+    destination.mkdir()
+    marker = destination / "foreign-marker.txt"
+    marker.write_text("must survive")
+    ample = _statvfs(f_files=1_048_576, f_favail=MIN_FREE_INODES)
+    done = _run_gate_probe(
+        collectonly=False,
+        basetemp=str(destination),
+        cwd=str(tmp_path),
+        exact_paths={},
+        default=ample,
+        temproot=None,
+    )
+    assert done.returncode == 4
+    assert "REFUSED ENVIRONMENT-ADMISSION" in done.stdout
+    assert "already exists" in done.stdout
+    assert "ADMITTED" not in done.stdout
+    assert marker.read_text() == "must survive"
