@@ -88,7 +88,11 @@ def install_session_temproot() -> Path | None:
     if not parent.is_dir():
         raise OSError(f"temporary parent {parent} is not a directory")
     base = parent
-    stamp = int(time.time())
+    # Millisecond epoch token: separates uniqueness retries from the
+    # identity token, so a recycled pid cannot fall inside the token's
+    # ambiguity window (a second-granularity token could not distinguish
+    # sub-second pid reuse from the original owner).
+    stamp = int(time.time() * 1000)
     last_error: OSError | None = None
     for attempt in range(8):
         candidate = base / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{stamp + attempt}"
@@ -437,37 +441,59 @@ def inode_admission_failure(
     return None
 
 
-def _pid_owns_wrapper(pid: int, wrapper: Path) -> bool:
-    """True when ``pid`` is alive AND started no later than the immutable
-    creation-epoch token embedded in the wrapper's name
-    (``<prefix><pid>-<epoch>``) — i.e. it is the session that created the
-    wrapper, not a later process that inherited a recycled pid.
+def _read_proc_identity(pid: int) -> tuple[int, str] | None:
+    """Return ``(process_start_ms, state)`` for ``pid`` from immutable
+    kernel inputs, or ``None`` when boot identity is unobservable."""
+    stat_text = Path(f"/proc/{pid}/stat").read_text()
+    fields = stat_text.rsplit(") ", 1)[1].split()
+    state = fields[0]  # field 3
+    starttime_ticks = int(fields[19])  # field 22
+    btime: int | None = None
+    for line in Path("/proc/stat").read_text().splitlines():
+        if line.startswith("btime "):
+            btime = int(line.split()[1])
+            break
+    if btime is None:
+        return None
+    start_ms = btime * 1000 + (starttime_ticks * 1000) // os.sysconf("SC_CLK_TCK")
+    return start_ms, state
 
-    Uses only immutable inputs: the kernel's process start time
-    (``/proc/<pid>/stat`` field 22 + ``/proc/stat`` btime) and the epoch
-    token recorded at wrapper creation. Directory mtime is deliberately
-    NOT used (it is mutable). Any unobservable or ambiguous process
+
+def _pid_owns_wrapper(
+    pid: int,
+    wrapper: Path,
+    *,
+    identity_reader: Callable[[int], tuple[int, str] | None] = _read_proc_identity,
+) -> bool:
+    """True when ``pid`` is the ORIGINAL owning process of ``wrapper``:
+    alive, not a zombie, and started no later than the immutable
+    millisecond creation token embedded in the wrapper's name
+    (``<prefix><pid>-<epoch-ms>``).
+
+    Uses only immutable inputs (kernel start time + the token recorded at
+    creation). A terminated-but-unreaped (zombie) process is retained
+    evidence, not an active session. Any unobservable or ambiguous
     identity returns False so the wrapper counts conservatively as
     retained evidence rather than escaping the budget.
     """
     try:
         suffix = wrapper.name[len(SESSION_TEMPROOT_PREFIX) :]
-        epoch_token = int(suffix.split("-", 1)[1])
-        stat_text = Path(f"/proc/{pid}/stat").read_text()
-        starttime_ticks = int(stat_text.rsplit(") ", 1)[1].split()[19])  # field 22
-        btime: int | None = None
-        for line in Path("/proc/stat").read_text().splitlines():
-            if line.startswith("btime "):
-                btime = int(line.split()[1])
-                break
-        if btime is None:
-            return False  # unobservable boot identity: count as retained
-        proc_start = btime + starttime_ticks / os.sysconf("SC_CLK_TCK")
-        # A process that started before the wrapper's creation epoch is
-        # the original owner; a later start means the pid was recycled.
-        return proc_start <= epoch_token + 1.0
-    except (OSError, ValueError, IndexError):
+        token_ms = int(suffix.split("-", 1)[1])
+    except (ValueError, IndexError):
         return False
+    try:
+        identity = identity_reader(pid)
+    except (OSError, ValueError):
+        return False
+    if identity is None:
+        return False
+    start_ms, state = identity
+    if state == "Z":
+        return False
+    # The original owner started before it created the wrapper; a
+    # recycled pid necessarily started after the owner died, which is
+    # after creation — strictly later than the token's truncation point.
+    return start_ms <= token_ms
 
 
 def wrapper_retention_budget_failure(
@@ -604,7 +630,9 @@ def pytest_configure(config: pytest.Config) -> None:
             returncode=4,
         )
     if wrapper is None:
-        # An override was already present and is respected untouched.
+        # An override was already present and became the wrapper's
+        # parent (the session env now points at the owned wrapper
+        # inside it); release restores the operator's original value.
         return
 
 

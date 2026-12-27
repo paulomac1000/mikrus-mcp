@@ -181,7 +181,7 @@ issue #56:
    classifies directories only by prefix, numbering and lock expiry, so a
    green session could prune another same-UID consumer's directories.
    Every session therefore installs a repo-namespaced wrapper root
-   `mikrus-mcp-pytest-<pid>-<epoch>` (created by, and owned by, that exact
+   `mikrus-mcp-pytest-<pid>-<epoch-ms>` (created by, and owned by, that exact
    session) as its `PYTEST_DEBUG_TEMPROOT`. An operator-provided
    `PYTEST_DEBUG_TEMPROOT` override is respected as the wrapper's PARENT
    (the owned wrapper is created inside it, not bypassing it); the original
@@ -249,7 +249,7 @@ Every mikrus-mcp session instead isolates its pytest lifecycle inside a
 repo-namespaced wrapper root that the session itself creates:
 
 ```text
-<temporary-root>/mikrus-mcp-pytest-<pid>-<epoch>/
+<temporary-root>/mikrus-mcp-pytest-<pid>-<epoch-ms>/
 ```
 
 The session removes its own wrapper at finish (only while it holds no
@@ -264,18 +264,25 @@ procedure:
    `--basetemp` destination is NOT repository-owned merely because this
    repository used it; reclaim directories inside such overrides only if
    you created them for this repository's sessions.
-2. List `mikrus-mcp-pytest-<pid>-<epoch>` directories directly under that
+2. List `mikrus-mcp-pytest-<pid>-<epoch-ms>` directories directly under that
    filesystem's temporary root — these are the only candidates; ignore the
    shared `pytest-of-<user>` root entirely.
-3. Verify per candidate, immediately before removal: the embedded `<pid>`
-   is not a running process AND has no surviving child process still using
-   the directory (check child pids / open files, not just the pid alone);
-   the path is owned by your UID; it is not a symlink (use `ls -ld`, not
-   `ls -l`); and its contents are structurally pytest-produced — only
-   `pytest-of-<user>` directories, numbered `pytest-<N>` directories,
-   `pytest-current` symlinks, and pytest's own test-artifact entries inside
-   numbered directories. Unknown entries mean unknown ownership: do not
-   remove that wrapper.
+3. Establish custody per candidate, immediately before removal —
+   name, UID, age or appearance NEVER prove ownership on their own:
+   the embedded `<pid>` is no longer the original owning process (dead,
+   or recycled — a live process that started AFTER the wrapper's
+   `<epoch-ms>` token belongs to the recycled pid, and the wrapper is
+   still retained evidence), it has no surviving child process still
+   using the directory (check child pids / open files, not just the pid
+   alone); the path is owned by your UID; it is not a symlink (use
+   `ls -ld`, not `ls -l`); and its contents are structurally
+   pytest-produced — only `pytest-of-<user>` directories, numbered
+   `pytest-<N>` directories, `pytest-current` symlinks, and pytest's own
+   test-artifact entries inside numbered directories. For sessions whose
+   identity receipt you captured (the child's JSON with the wrapper
+   pathname and its `(device, inode)`), verify that exact identity
+   before removal. Unknown entries mean unknown ownership: do not remove
+   that wrapper.
 4. Remove exactly the verified wrapper directories (a plain
    `rm -rf <one verified wrapper>` is acceptable at this point BECAUSE the
    structural verification passed for that exact path), then independently

@@ -439,9 +439,9 @@ def test_retention_budget_ignores_live_session_wrappers(tmp_path: Path) -> None:
         wrapper_retention_budget_failure,
     )
 
-    epoch = int(time.time())
+    epoch_ms = int(time.time() * 1000)
     for index in range(MAX_SESSION_WRAPPERS):
-        (tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{epoch + index}").mkdir()
+        (tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{epoch_ms + index}").mkdir()
     assert wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir) is None
 
 
@@ -521,29 +521,78 @@ def test_lifecycle_budget_refusal_prevents_admission(tmp_path: Path) -> None:
 # --- F15: suite-final outer-session state readback --------------------------
 
 
-def test_outer_session_ownership_state_is_uncontaminated() -> None:
-    """F15 in-process state readback: after every resource test above, the
-    outer session's conftest ownership state is coherent with its mode —
-    wrapper-managed (recorded identity, canonical parent, generated
-    override flag, env entry) or explicit-basetemp (no wrapper created) —
-    with no nested-test contamination. Post-sessionfinish filesystem
-    cleanup readback is obtained externally by the gate driver, since a
-    test running inside the active session cannot observe its own finish."""
+def _assert_outer_session_ownership(pytestconfig: pytest.Config) -> None:
+    """F15 state assertion, mode derived INDEPENDENTLY from the pytest
+    config (not from the ownership globals being validated): an explicit
+    --basetemp session must own NO wrapper with no stale fields; a
+    wrapper-managed session must own a live wrapper with coherent
+    identity, canonical parent, override flag and env entry, and an
+    original-override record that is either absent or a path other than
+    the wrapper itself."""
     import conftest
 
     wrapper = conftest._session_temproot
-    if wrapper is None:
-        # Valid explicit --basetemp mode: no owned wrapper is created,
-        # and no stale ownership fields may remain from a nested test.
+    if getattr(pytestconfig.option, "basetemp", None):
+        assert wrapper is None, "explicit --basetemp session must not own a wrapper"
         assert conftest._session_temproot_identity is None
         assert conftest._session_temproot_parent is None
         assert conftest._session_temproot_generated_override is False
+        assert conftest._session_original_temproot is None
         return
+    # Wrapper-managed session: a wrapper MUST exist — a cleared ownership
+    # state here is contamination, not an alternative mode.
+    assert wrapper is not None, "wrapper-managed session must own a wrapper"
     observed = os.lstat(wrapper)
     assert conftest._session_temproot_identity == (observed.st_dev, observed.st_ino)
     assert conftest._session_temproot_parent == wrapper.parent
     assert conftest._session_temproot_generated_override is True
+    original = conftest._session_original_temproot
+    assert original is None or Path(original) != wrapper, (
+        "original-override record must never point at the wrapper itself"
+    )
     assert os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(wrapper)
+
+
+def test_outer_session_ownership_state_is_uncontaminated(pytestconfig: pytest.Config) -> None:
+    """F15 in-process state readback: after every resource test above, the
+    outer session's conftest ownership state is coherent with its mode and
+    free of nested-test contamination. Post-sessionfinish filesystem
+    cleanup readback is obtained externally by the gate driver, since a
+    test running inside the active session cannot observe its own finish."""
+    _assert_outer_session_ownership(pytestconfig)
+
+
+def test_outer_session_sentinel_detects_cleared_state(pytestconfig: pytest.Config) -> None:
+    """F15 negative control: the sentinel must FAIL when a wrapper-managed
+    session's ownership globals are cleared (the previous fail-open defect
+    classified cleared state as an explicit-basetemp session). State is
+    saved and restored around the tampering."""
+    import conftest
+
+    if conftest._session_temproot is None:
+        pytest.skip("explicit-basetemp session: negative control targets wrapper-managed mode")
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_parent = None
+    conftest._session_temproot_generated_override = False
+    try:
+        with pytest.raises(AssertionError):
+            _assert_outer_session_ownership(pytestconfig)
+    finally:
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
 
 
 # --- F07 PID reuse + F08 explicit basetemp fail-closed ---------------------

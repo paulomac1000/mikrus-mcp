@@ -87,16 +87,20 @@ def _probe_body(pidfile: Path, tail: str) -> str:
         "import json, os, time\n"
         "import conftest\n"
         "def test_probe(tmp_path):\n"
-        "    (tmp_path / 'started').write_text('1')\n"
-        f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
         "    wrapper = conftest._session_temproot\n"
         "    identity = conftest._session_temproot_identity\n"
-        f"    open({str(receiptfile)!r}, 'w').write(json.dumps({{\n"
+        "    receipt = json.dumps({\n"
         "        'pid': os.getpid(),\n"
         "        'wrapper': str(wrapper) if wrapper else None,\n"
         "        'dev': identity[0] if identity else None,\n"
         "        'ino': identity[1] if identity else None,\n"
-        "    }))\n"
+        "    })\n"
+        f"    tmp = {str(receiptfile)!r} + '.tmp'\n"
+        "    open(tmp, 'w').write(receipt)\n"
+        "    os.replace(tmp, "
+        f"{str(receiptfile)!r})\n"
+        f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+        "    (tmp_path / 'started').write_text('1')\n"
         f"{tail}\n"
     )
 
@@ -136,6 +140,45 @@ def _reclaim_child_wrapper(receiptfile: Path, disposable_root: Path) -> None:
     )
     shutil.rmtree(wrapper)
     assert not os.path.lexists(wrapper)
+
+
+def _await_ready_child(
+    process: subprocess.Popen[bytes],
+    pidfile: Path,
+    disposable_root: Path,
+    deadline_s: float = 60.0,
+) -> tuple[int, dict[str, object]]:
+    """Wait for the child's readiness: exact pid (== Popen pid), a
+    COMPLETED identity receipt (pid/wrapper/dev/ino), the started marker
+    inside the child's own pid-bound wrapper, containment in the
+    fixture-owned disposable root, liveness via Popen.poll() and
+    os.kill(pid, 0). Returns (child_pid, identity_receipt)."""
+    child_pid = _read_child_pid(pidfile, deadline_s)
+    assert child_pid == process.pid, (
+        f"pid mismatch: probe recorded {child_pid}, Popen spawned {process.pid}"
+    )
+    identity = _child_identity_receipt(pidfile, deadline_s)
+    assert identity["pid"] == process.pid
+    wrapper = Path(str(identity["wrapper"]))
+    assert wrapper is not None, "child recorded no owned wrapper"
+    assert wrapper.resolve().is_relative_to(disposable_root.resolve()), (
+        f"child wrapper {wrapper} outside fixture-owned root {disposable_root}"
+    )
+    observed = os.lstat(wrapper)
+    assert (observed.st_dev, observed.st_ino) == (identity["dev"], identity["ino"])
+    assert not wrapper.is_symlink()
+    deadline = time.monotonic() + deadline_s
+    started = False
+    while time.monotonic() < deadline:
+        wrappers = _wrapper_glob(child_pid, disposable_root)
+        if wrappers and list(wrappers[0].glob("pytest-of-*/pytest-*/test_probe0/started")):
+            started = True
+            break
+        time.sleep(0.2)
+    assert started, "probe never reached its body"
+    assert process.poll() is None, "child exited before signal delivery"
+    os.kill(child_pid, 0)  # raises ProcessLookupError if already gone
+    return child_pid, identity
 
 
 def _read_child_pid(pidfile: Path, deadline_s: float = 60.0) -> int:
@@ -334,39 +377,22 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
                 stderr=subprocess.STDOUT,
             )
         receipt["popen_pid"] = process.pid
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            try:
-                child_pid = int(pidfile.read_text().strip())
-                break
-            except (OSError, ValueError):
-                time.sleep(0.2)
-        assert child_pid is not None, "child pid never recorded"
+        # Readiness handshake: the child must have published its COMPLETED
+        # identity receipt (atomic os.replace) BEFORE it is declared
+        # ready — a signal delivered before the receipt could interrupt
+        # receipt creation and leave custody evidence missing.
+        try:
+            child_pid, identity = _await_ready_child(
+                process, pidfile, child_temproot, deadline_s=60
+            )
+        except AssertionError:
+            receipt["readiness_handshake"] = "FAILED"
+            raise
+        receipt["readiness_handshake"] = "OK"
         receipt["child_pid"] = child_pid
-        # Exact process identity: the probe records os.getpid() of the
-        # pytest child itself, so it must equal the Popen pid (no
-        # intermediate wrapper process).
-        assert child_pid == process.pid, (
-            f"pid mismatch: probe recorded {child_pid}, Popen spawned {process.pid}"
-        )
-        # Readiness handshake: the probe entered its body (started marker
-        # inside its own pid-bound wrapper) and the process is still alive.
-        deadline = time.monotonic() + 30
-        started = False
-        while time.monotonic() < deadline:
-            wrappers = _wrapper_glob(child_pid, child_temproot)
-            if wrappers and list(wrappers[0].glob("pytest-of-*/pytest-*/test_probe0/started")):
-                started = True
-                break
-            time.sleep(0.2)
-        assert started, (
-            "probe never reached its body; child output: "
-            f"{child_log.read_text(errors='replace')[-800:]}"
-        )
+        receipt["identity_receipt"] = {k: identity[k] for k in ("pid", "wrapper", "dev", "ino")}
         receipt["started_marker"] = True
-        assert process.poll() is None, "child exited before signal delivery"
-        os.kill(child_pid, 0)  # raises ProcessLookupError if already gone
-        receipt["poll_before_signal"] = None
+        receipt["poll_before_signal"] = process.poll()
         receipt["liveness_before_signal"] = True
         receipt["signal_requested"] = sig.name
         try:
@@ -428,17 +454,19 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
 # --- release decision unit tests (foreign / unknown / substitution) --------
 
 
-def _adopt_wrapper(
-    sandbox: Path, *, parent: Path | None = None
-) -> tuple[Path, tuple, dict[str, str]]:
-    """Create an owned wrapper through the real mechanism. Returns the
-    wrapper, the outer session's FULL ownership state to restore
-    afterwards, and a snapshot of the environment to restore. With
-    ``parent`` the wrapper is created inside that disposable directory
-    (the operator-override path), keeping rename-based scenarios on a
-    single filesystem."""
+_ADOPTED_IDENTITIES: dict[str, tuple[int, int]] = {}
+
+
+def _adopt_wrapper(parent: Path) -> tuple[Path, tuple, dict[str, str]]:
+    """Create an owned wrapper through the real mechanism, confined to a
+    FIXTURE-OWNED disposable parent (the operator-override path). The
+    wrapper's exact (dev, ino) identity is recorded at adoption so the
+    restoration helper can never delete a substituted directory. Returns
+    the wrapper, the outer session's FULL ownership state to restore
+    afterwards, and a snapshot of the environment to restore."""
     import conftest
 
+    parent.mkdir(parents=True, exist_ok=True)
     saved = (
         conftest._session_temproot,
         conftest._session_temproot_identity,
@@ -447,11 +475,7 @@ def _adopt_wrapper(
         conftest._session_original_temproot,
     )
     saved_env = dict(os.environ)
-    if parent is not None:
-        parent.mkdir(parents=True, exist_ok=True)
-        os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
-    else:
-        os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
     conftest._session_temproot = None
     conftest._session_temproot_identity = None
     conftest._session_temproot_generated_override = False
@@ -459,6 +483,8 @@ def _adopt_wrapper(
     conftest._session_original_temproot = None
     wrapper = install_session_temproot()
     assert wrapper is not None and wrapper.exists()
+    observed = os.lstat(wrapper)
+    _ADOPTED_IDENTITIES[str(wrapper)] = (observed.st_dev, observed.st_ino)
     return wrapper, saved, saved_env
 
 
@@ -480,10 +506,22 @@ def _restore_wrapper_state(saved: tuple, saved_env: dict[str, str], wrapper: Pat
     os.environ.clear()
     os.environ.update(saved_env)
     if os.path.lexists(wrapper):  # orphaned by a refused release: reclaim
-        if wrapper.is_symlink():
-            wrapper.unlink()
-        else:
-            shutil.rmtree(wrapper, ignore_errors=True)
+        # Identity guard: reclaim ONLY the exact directory adopted above.
+        # A substituted directory at the same pathname (a correct refusal
+        # held it) must survive — deleting it would bypass the protection
+        # the suite exists to establish.
+        recorded = _ADOPTED_IDENTITIES.get(str(wrapper))
+        if recorded is not None:
+            try:
+                observed = os.lstat(wrapper)
+            except OSError:
+                observed = None
+            if observed is not None and (observed.st_dev, observed.st_ino) == recorded:
+                if wrapper.is_symlink():
+                    wrapper.unlink()
+                else:
+                    shutil.rmtree(wrapper, ignore_errors=True)
+            _ADOPTED_IDENTITIES.pop(str(wrapper), None)
 
 
 def test_release_refuses_foreign_wrapper(tmp_path: Path) -> None:
@@ -517,7 +555,7 @@ def test_release_refuses_unknown_owned_content(tmp_path: Path) -> None:
     """Unknown content inside the wrapper — an empty foreign subdirectory,
     a hidden file, a numbered regular file — fails the cleanup closed:
     nothing inside is mutated."""
-    wrapper, saved, saved_env = _adopt_wrapper(tmp_path)
+    wrapper, saved, saved_env = _adopt_wrapper(tmp_path / "adopt-root")
     try:
         unknown_dir = wrapper / "unknown-owned-dir"
         unknown_dir.mkdir()
@@ -538,7 +576,7 @@ def test_release_refuses_unknown_owned_content(tmp_path: Path) -> None:
 def test_release_refuses_unknown_content_inside_pytest_of(tmp_path: Path) -> None:
     """Unknown content inside the pytest-of-* intermediate (a foreign
     directory, a stray file, a symlink) also fails the cleanup closed."""
-    wrapper, saved, saved_env = _adopt_wrapper(tmp_path)
+    wrapper, saved, saved_env = _adopt_wrapper(tmp_path / "adopt-root")
     try:
         pytest_of = wrapper / "pytest-of-pablo"
         pytest_of.mkdir()
@@ -556,7 +594,7 @@ def test_release_refuses_symlink_substitution(tmp_path: Path) -> None:
     """A wrapper path replaced by a symlink (path substitution) fails the
     cleanup closed — the symlink is not followed and the target is
     untouched."""
-    wrapper, saved, saved_env = _adopt_wrapper(tmp_path)
+    wrapper, saved, saved_env = _adopt_wrapper(tmp_path / "adopt-root")
     try:
         target = tmp_path / "substitution-target"
         target.mkdir()
@@ -577,8 +615,8 @@ def test_release_refuses_directory_substitution(tmp_path: Path) -> None:
     sits exactly at the original pathname, and the refusal is
     identity-caused: the expected pathname exists while nothing is
     consumed."""
-    sandbox = tmp_path / "substitution-root"
-    wrapper, saved, saved_env = _adopt_wrapper(tmp_path, parent=sandbox)
+    sandbox = tmp_path / "substitution-root" / "sandbox"
+    wrapper, saved, saved_env = _adopt_wrapper(sandbox)
     try:
         original_stat = os.lstat(wrapper)
         kept = sandbox / f"{wrapper.name}-kept"
@@ -610,7 +648,7 @@ def test_release_refuses_directory_substitution(tmp_path: Path) -> None:
 def test_release_refuses_retained_numbered_residue(tmp_path: Path) -> None:
     """A wrapper holding a numbered directory (retained debug evidence of a
     failing session) is not removed by the release path."""
-    wrapper, saved, saved_env = _adopt_wrapper(tmp_path)
+    wrapper, saved, saved_env = _adopt_wrapper(tmp_path / "adopt-root")
     try:
         numbered = wrapper / "pytest-of-pablo" / "pytest-0"
         numbered.mkdir(parents=True)
@@ -623,7 +661,7 @@ def test_release_refuses_retained_numbered_residue(tmp_path: Path) -> None:
 def test_release_removes_own_wrapper_with_readback(tmp_path: Path) -> None:
     """Success path: an empty owned wrapper is removed and the removal is
     verified by an independent lexists readback."""
-    wrapper, saved, saved_env = _adopt_wrapper(tmp_path)
+    wrapper, saved, saved_env = _adopt_wrapper(tmp_path / "adopt-root")
     try:
         assert release_session_temproot() is True
         assert not os.path.lexists(wrapper)
@@ -690,7 +728,8 @@ def test_release_restores_environment_and_allows_reinstall(tmp_path: Path) -> No
     """Release resets the session ownership state (identity + generated
     override flag + environment entry), so a repeated in-process session
     can establish a fresh wrapper without inheriting the removed one."""
-    first, saved, saved_env = _adopt_wrapper(tmp_path)
+    adopt_parent = tmp_path / "adopt-root"
+    first, saved, saved_env = _adopt_wrapper(adopt_parent)
     try:
         assert release_session_temproot() is True
         import conftest
@@ -701,7 +740,10 @@ def test_release_restores_environment_and_allows_reinstall(tmp_path: Path) -> No
         # ownership fields reset with the rest of the state.
         assert conftest._session_temproot_parent is None
         assert conftest._session_original_temproot is None
-        assert "PYTEST_DEBUG_TEMPROOT" not in os.environ
+        # This adoption ran through the operator-override path: install
+        # recorded the adopt parent as the original override value, so
+        # release restores THAT value (it does not pop the variable).
+        assert os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(adopt_parent)
         # Repeated in-process session: a fresh owned wrapper is established.
         second = install_session_temproot()
         assert second is not None and second.exists()
@@ -833,6 +875,67 @@ def test_consecutive_failing_runs_accumulate_bounded_residue(
         _reclaim_child_wrapper(receipt, child_temproot)
     for pid in pids:
         assert _wrapper_glob(pid, child_temproot) == []
+
+
+# --- F05/F06 negative control: no receipt -> no signal delivery ------------
+
+
+def test_signal_delivery_requires_completed_identity_receipt(
+    tmp_path: Path, child_temproot: Path
+) -> None:
+    """Negative control: a probe that publishes its pid and started marker
+    but NEVER its identity receipt must NOT receive the signal — the
+    readiness handshake fails closed before delivery, and the fixture-owned
+    disposable root is reclaimed as fixture property (root custody, not
+    glob custody)."""
+    pidfile = tmp_path / "child-noreceipt.pid"
+    receiptfile = pidfile.with_name(f"{pidfile.stem}-identity.json")
+    child_log = tmp_path / "child-noreceipt.log"
+    live_test = _write_live_probe(
+        "test_iss56_noreceipt_probe.py",
+        (
+            "import os, time\n"
+            "def test_probe(tmp_path):\n"
+            f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+            "    (tmp_path / 'started').write_text('1')\n"
+            "    time.sleep(20)\n"
+        ),
+    )
+    process: subprocess.Popen[bytes] | None = None
+    try:
+        with child_log.open("wb") as sink:
+            process = subprocess.Popen(  # noqa: S603
+                [sys.executable, "-m", "pytest", "-q", str(live_test), "-p", "no:cacheprovider"],
+                cwd=str(REPO_ROOT),
+                env=dict(os.environ),
+                stdout=sink,
+                stderr=subprocess.STDOUT,
+            )
+        # The pid appears, but the identity receipt never does.
+        deadline = time.monotonic() + 30
+        pid_seen = False
+        while time.monotonic() < deadline:
+            if pidfile.exists():
+                pid_seen = True
+                break
+            time.sleep(0.2)
+        assert pid_seen, "child pid never recorded"
+        with pytest.raises(AssertionError):
+            _child_identity_receipt(pidfile, deadline_s=5)
+        # The readiness handshake must refuse to declare this child ready.
+        with pytest.raises(AssertionError):
+            _await_ready_child(process, pidfile, child_temproot, deadline_s=5)
+        assert process.poll() is None, "child must still be alive (no signal delivered)"
+        assert not receiptfile.exists()
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=30)
+        live_test.unlink(missing_ok=True)
+        # The disposable ROOT is fixture-owned: its whole content was
+        # created by this test's own child, so root-level reclamation is
+        # fixture custody, not resource-glob custody.
+        shutil.rmtree(child_temproot, ignore_errors=True)
 
 
 # --- F09: identity-bound recovery refuses foreign/substituted wrappers ----
