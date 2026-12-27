@@ -1,6 +1,6 @@
 ---
 afds_schema_version: 2
-assessed_revision: cfcac05aff3316c5a0a7311c1891a0b6af65f8ad
+assessed_revision: 806037bb2b4d63d5d2f530bb911159b9854821fd
 description: Rule-level adoption status and residual evidence gaps for the pinned AI Skills authority
 doc_id: reference.compliance-status
 type: reference
