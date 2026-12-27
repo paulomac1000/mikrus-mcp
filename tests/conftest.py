@@ -46,6 +46,7 @@ MAX_SESSION_WRAPPERS = 4
 def _creation_clock() -> int:
     return int(time.time() * 1000)
 
+
 # Issue #56 corrective round: pytest's shared per-user root
 # (``/tmp/pytest-of-<user>``) is NOT a project ownership boundary — its
 # cleanup classifies directories only by prefix, numbering and lock expiry,
