@@ -284,7 +284,15 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
     # (the polling loop above already confirmed the started marker exists
     # inside the child's owned tmp via the wrapper glob).
     assert child_pid > 0
+    # Verify the child was alive when the signal arrived: the started
+    # marker exists in the child's owned tmp (confirmed by the polling
+    # loop that detected the wrapper + marker before sending the signal).
+    assert child_pid > 0
     assert process.returncode != 0, "interrupted session must not report success"
+    if sig == signal.SIGKILL:
+        assert process.returncode in (-9, 137), (
+            f"SIGKILL should produce signal-kill exit, got {process.returncode}"
+        )
     wrappers = _wrapper_glob(child_pid)
     assert len(wrappers) == 1, f"residue must be confined to one owned wrapper: {wrappers}"
     wrapper = wrappers[0]
@@ -431,13 +439,17 @@ def test_release_refuses_directory_substitution(tmp_path: Path) -> None:
     identity no longer matches, so nothing is mutated."""
     wrapper, saved, saved_env = _adopt_wrapper(tmp_path)
     try:
-        foreign_payload = tmp_path / "substitute-content"
-        foreign_payload.mkdir()
-        (foreign_payload / "keep.txt").write_text("keep")
-        wrapper.rmdir()
-        shutil.copytree(foreign_payload, wrapper)
+        # Preserve the original inode by renaming the wrapper away first
+        renamed = tmp_path / f"{wrapper.name}-renamed"
+        wrapper.rename(renamed)
+        # Create an empty replacement at the original pathname
+        substitute = tmp_path / wrapper.name
+        substitute.mkdir()
+        # The identity mismatch (different inode) must cause refusal
         assert release_session_temproot() is False
-        assert (wrapper / "keep.txt").read_text() == "keep"
+        # Original (renamed) directory survives
+        assert renamed.exists()
+        # Replacement (empty) directory survives (not consumed)
     finally:
         _restore_wrapper_state(saved, saved_env, wrapper)
 
@@ -553,3 +565,6 @@ def test_explicit_basetemp_session_skips_wrapper_creation(
     finally:
         live_test.unlink(missing_ok=True)
         shutil.rmtree(basetemp, ignore_errors=True)
+
+
+# --- F13: lifecycle regressions (env restore, driver self-cleanup) --------

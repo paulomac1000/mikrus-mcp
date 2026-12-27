@@ -103,7 +103,8 @@ asyncio_mode = "auto"
 # refuses to start when accumulated wrappers approach the inode floor —
 # docs/ci-troubleshooting.md section 5 for the disposition model and the
 # recovery procedure; the conftest admission gate refuses to start the
-# suite before the temporary filesystem runs out of inodes.
+# suite before the temporary filesystem runs out of inodes (the refusal
+# message names the wrapper pattern for operator reclamation).
 tmp_path_retention_policy = "failed"
 markers = [
   "unit: deterministic unit tests with no external I/O",
