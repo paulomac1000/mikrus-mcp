@@ -609,19 +609,25 @@ def test_retention_budget_counts_recycled_pid_wrapper(tmp_path: Path) -> None:
         wrapper_retention_budget_failure,
     )
 
-    for index in range(MAX_SESSION_WRAPPERS):
-        # Epoch token 1 predates this process's start: the live pid is a
-        # recycled pid, so these wrappers are retained evidence.
-        wrapper = tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-1"
-        if not wrapper.exists():
-            wrapper.mkdir()
-        # A distinct directory per index with the same recycled pid token.
-        other = tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-1-{index}"
-        other.mkdir()
+    # Correctly formatted, independently distinguishable fixtures: every
+    # wrapper embeds a valid millisecond token that predates this
+    # process's start, so the live pid is a RECYCLED pid and each wrapper
+    # is retained evidence. If classification wrongly excluded any of
+    # them, the count drops below the budget and no refusal fires — the
+    # test fails, exposing the classification defect.
+    recycled_tokens = [1_000_000 + 1_000 * index for index in range(MAX_SESSION_WRAPPERS)]
+    wrappers = [
+        tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{token}" for token in recycled_tokens
+    ]
+    for wrapper in wrappers:
+        wrapper.mkdir()
     message = wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir)
     assert message is not None
     assert "ENVIRONMENT-ADMISSION" in message
     assert "retention budget" in message
+    # Reclaim one; the remaining recycled wrappers stay below the budget.
+    shutil.rmtree(wrappers[0])
+    assert wrapper_retention_budget_failure(tmp_path, listdir_fn=os.listdir) is None
 
 
 def test_lifecycle_existing_explicit_basetemp_refuses_fail_closed(

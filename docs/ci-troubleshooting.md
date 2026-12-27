@@ -281,8 +281,13 @@ procedure:
    test-artifact entries inside numbered directories. For sessions whose
    identity receipt you captured (the child's JSON with the wrapper
    pathname and its `(device, inode)`), verify that exact identity
-   before removal. Unknown entries mean unknown ownership: do not remove
-   that wrapper.
+   before removal — that receipt is the strongest custody evidence.
+   When no receipt exists, the conjunction of the checks above
+   (process-generation classification, structural pytest-only content,
+   UID match, no symlink, no surviving child user) is the required
+   positive custody evidence; if any check is inconclusive, custody is
+   NOT established. Unknown entries mean unknown ownership: do not
+   remove that wrapper.
 4. Remove exactly the verified wrapper directories (a plain
    `rm -rf <one verified wrapper>` is acceptable at this point BECAUSE the
    structural verification passed for that exact path), then independently

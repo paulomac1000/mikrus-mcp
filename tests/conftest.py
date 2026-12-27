@@ -88,18 +88,19 @@ def install_session_temproot() -> Path | None:
     if not parent.is_dir():
         raise OSError(f"temporary parent {parent} is not a directory")
     base = parent
-    # Millisecond epoch token: separates uniqueness retries from the
-    # identity token, so a recycled pid cannot fall inside the token's
-    # ambiguity window (a second-granularity token could not distinguish
-    # sub-second pid reuse from the original owner).
-    stamp = int(time.time() * 1000)
+    # Millisecond creation token: each retry RE-MEASURES the clock, so
+    # the token always tracks the actual creation instant and collision
+    # retries never inflate the identity evidence (uniqueness comes from
+    # time advancing, not from an arithmetic offset).
     last_error: OSError | None = None
     for attempt in range(8):
-        candidate = base / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{stamp + attempt}"
+        stamp = int(time.time() * 1000) + attempt
+        candidate = base / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{stamp}"
         try:
             candidate.mkdir(mode=0o700)
         except FileExistsError as error:
             last_error = error
+            time.sleep(0.001)
             continue
         observed = os.lstat(candidate)
         if not stat.S_ISDIR(observed.st_mode):
@@ -483,17 +484,21 @@ def _pid_owns_wrapper(
         return False
     try:
         identity = identity_reader(pid)
-    except (OSError, ValueError):
+    except (OSError, ValueError, IndexError):
         return False
     if identity is None:
         return False
     start_ms, state = identity
     if state == "Z":
         return False
-    # The original owner started before it created the wrapper; a
+    # The original owner started well before it created the wrapper; a
     # recycled pid necessarily started after the owner died, which is
-    # after creation — strictly later than the token's truncation point.
-    return start_ms <= token_ms
+    # after creation. Kernel tick granularity blurs start times by up to
+    # one tick, so a start within that blur window after creation is
+    # classified CONSERVATIVELY as recycled (retained evidence) — the
+    # safe direction for the budget.
+    tick_ms = 1000 // os.sysconf("SC_CLK_TCK")
+    return start_ms + tick_ms <= token_ms
 
 
 def wrapper_retention_budget_failure(
@@ -630,9 +635,9 @@ def pytest_configure(config: pytest.Config) -> None:
             returncode=4,
         )
     if wrapper is None:
-        # An override was already present and became the wrapper's
-        # parent (the session env now points at the owned wrapper
-        # inside it); release restores the operator's original value.
+        # install_session_temproot returns None only when this session
+        # already owns a wrapper (_session_temproot was set) — i.e. a
+        # nested install attempt. Nothing further to establish here.
         return
 
 

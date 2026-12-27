@@ -158,24 +158,35 @@ def _await_ready_child(
         f"pid mismatch: probe recorded {child_pid}, Popen spawned {process.pid}"
     )
     identity = _child_identity_receipt(pidfile, deadline_s)
-    assert identity["pid"] == process.pid
-    wrapper = Path(str(identity["wrapper"]))
-    assert wrapper is not None, "child recorded no owned wrapper"
+    # Validate the RAW receipt fields BEFORE converting: a null wrapper,
+    # null identity components, or an out-of-root path must fail closed.
+    raw_wrapper = identity["wrapper"]
+    assert isinstance(raw_wrapper, str) and raw_wrapper, "receipt wrapper missing"
+    assert isinstance(identity["dev"], int) and isinstance(identity["ino"], int), (
+        "receipt identity components missing"
+    )
+    assert identity["pid"] == process.pid, "receipt pid mismatch"
+    wrapper = Path(raw_wrapper)
+    assert wrapper.name.startswith(f"{SESSION_TEMPROOT_PREFIX}{process.pid}-"), (
+        "receipt wrapper name is not pid-bound"
+    )
     assert wrapper.resolve().is_relative_to(disposable_root.resolve()), (
         f"child wrapper {wrapper} outside fixture-owned root {disposable_root}"
     )
     observed = os.lstat(wrapper)
     assert (observed.st_dev, observed.st_ino) == (identity["dev"], identity["ino"])
     assert not wrapper.is_symlink()
+    # Readiness is observed EXCLUSIVELY inside the receipt-identified
+    # wrapper — never in a glob-selected sibling that could belong to a
+    # different wrapper sharing the pid pattern.
     deadline = time.monotonic() + deadline_s
     started = False
     while time.monotonic() < deadline:
-        wrappers = _wrapper_glob(child_pid, disposable_root)
-        if wrappers and list(wrappers[0].glob("pytest-of-*/pytest-*/test_probe0/started")):
+        if list(wrapper.glob("pytest-of-*/pytest-*/test_probe0/started")):
             started = True
             break
         time.sleep(0.2)
-    assert started, "probe never reached its body"
+    assert started, f"probe never reached its body inside the receipt wrapper {wrapper}"
     assert process.poll() is None, "child exited before signal delivery"
     os.kill(child_pid, 0)  # raises ProcessLookupError if already gone
     return child_pid, identity
@@ -334,6 +345,34 @@ def test_failing_session_retains_bounded_owned_residue(
 # --- interruption signals: real SIGINT / SIGTERM / SIGKILL -----------------
 
 
+def _deliver_after_readiness(
+    process: subprocess.Popen[bytes],
+    pidfile: Path,
+    disposable_root: Path,
+    sig: signal.Signals,
+    receipt: dict[str, object],
+) -> int:
+    """The SINGLE handshake-and-dispatch path used by both the positive
+    signal acceptance and its negative control: readiness (including the
+    completed identity receipt) is validated before ANY delivery, and the
+    signal is delivered only through this boundary."""
+    child_pid, identity = _await_ready_child(process, pidfile, disposable_root)
+    receipt["readiness_handshake"] = "OK"
+    receipt["child_pid"] = child_pid
+    receipt["identity_receipt"] = {k: identity[k] for k in ("pid", "wrapper", "dev", "ino")}
+    receipt["started_marker"] = True
+    receipt["poll_before_signal"] = process.poll()
+    receipt["liveness_before_signal"] = True
+    receipt["signal_requested"] = sig.name
+    try:
+        process.send_signal(sig)
+    except OSError as error:
+        receipt["signal_delivery_error"] = repr(error)
+        raise
+    receipt["signal_delivered"] = sig.name
+    return child_pid
+
+
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGKILL])
 def test_interrupted_session_confines_residue_to_owned_wrapper(
     tmp_path: Path, sig: signal.Signals, child_temproot: Path
@@ -382,25 +421,10 @@ def test_interrupted_session_confines_residue_to_owned_wrapper(
         # ready — a signal delivered before the receipt could interrupt
         # receipt creation and leave custody evidence missing.
         try:
-            child_pid, identity = _await_ready_child(
-                process, pidfile, child_temproot, deadline_s=60
-            )
+            child_pid = _deliver_after_readiness(process, pidfile, child_temproot, sig, receipt)
         except AssertionError:
             receipt["readiness_handshake"] = "FAILED"
             raise
-        receipt["readiness_handshake"] = "OK"
-        receipt["child_pid"] = child_pid
-        receipt["identity_receipt"] = {k: identity[k] for k in ("pid", "wrapper", "dev", "ino")}
-        receipt["started_marker"] = True
-        receipt["poll_before_signal"] = process.poll()
-        receipt["liveness_before_signal"] = True
-        receipt["signal_requested"] = sig.name
-        try:
-            process.send_signal(sig)
-        except OSError as error:
-            receipt["signal_delivery_error"] = repr(error)
-            raise
-        receipt["signal_delivered"] = sig.name
         process.wait(timeout=120)
         receipt["returncode"] = process.returncode
         receipt["child_output_tail"] = child_log.read_text(errors="replace")[-600:]
@@ -881,7 +905,7 @@ def test_consecutive_failing_runs_accumulate_bounded_residue(
 
 
 def test_signal_delivery_requires_completed_identity_receipt(
-    tmp_path: Path, child_temproot: Path
+    tmp_path: Path, child_temproot: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Negative control: a probe that publishes its pid and started marker
     but NEVER its identity receipt must NOT receive the signal — the
@@ -898,7 +922,7 @@ def test_signal_delivery_requires_completed_identity_receipt(
             "def test_probe(tmp_path):\n"
             f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
             "    (tmp_path / 'started').write_text('1')\n"
-            "    time.sleep(20)\n"
+            "    time.sleep(120)\n"
         ),
     )
     process: subprocess.Popen[bytes] | None = None
@@ -927,6 +951,25 @@ def test_signal_delivery_requires_completed_identity_receipt(
             _await_ready_child(process, pidfile, child_temproot, deadline_s=5)
         assert process.poll() is None, "child must still be alive (no signal delivered)"
         assert not receiptfile.exists()
+        # Dispatch-boundary control: run the SAME handshake-and-dispatch
+        # path the positive scenario uses, with a spy on the delivery
+        # primitive. Readiness failure must raise BEFORE the boundary and
+        # the spy must record ZERO dispatch calls — this fails if a
+        # regression ever moves delivery ahead of readiness validation.
+        deliveries: list[str] = []
+        original_send = subprocess.Popen.send_signal
+
+        def spying_send(self: subprocess.Popen[bytes], signal_num: object) -> None:
+            deliveries.append(str(signal_num))
+            original_send(self, signal_num)
+
+        monkeypatch.setattr(subprocess.Popen, "send_signal", spying_send)
+        with pytest.raises(AssertionError):
+            _deliver_after_readiness(process, pidfile, child_temproot, signal.SIGINT, {})
+        assert deliveries == [], (
+            "signal dispatched despite failed readiness — dispatch boundary bypassed"
+        )
+        assert process.poll() is None, "child must survive a readiness-refused delivery"
     finally:
         if process is not None and process.poll() is None:
             process.kill()
