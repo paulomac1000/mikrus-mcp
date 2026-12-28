@@ -289,8 +289,12 @@ procedure:
      pytest-produced — only `pytest-of-<user>` directories, numbered
      `pytest-<N>` directories, `pytest-current` symlinks, the wrapper's
      own top-level `creation-receipt.json` regular file (validated
-     against the directory identity as above), and pytest's own
-     test-artifact entries inside numbered directories.
+     against the directory identity as above), the publication tmp
+     `creation-receipt.json.tmp` regular file WHEN its (device, inode)
+     equals the verified receipt's (it is a deliberate second hardlink
+     of the same inode left by successful publication — same-identity
+     only; a mismatching tmp is unknown content → retain), and pytest's
+     own test-artifact entries inside numbered directories.
    * FAILED RESTORATION CONTENT: a wrapper whose restoration failed may
      contain incomplete or substituted receipt content retained as
      UNVERIFIED (the session never deletes its own partial restoration

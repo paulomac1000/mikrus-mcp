@@ -75,6 +75,7 @@ CREATION_RECEIPT_NAME = "creation-receipt.json"
 _PYTEST_OF_RE = re.compile(r"pytest-of-.+")
 _NUMBERED_RE = re.compile(r"pytest-\d+")
 
+_session_receipt_identity: tuple[int, int] | None = None
 _session_temproot: Path | None = None
 _session_temproot_identity: tuple[int, int] | None = None
 _session_temproot_generated_override = False
@@ -424,6 +425,7 @@ def install_session_temproot() -> Path | None:
     global _session_temproot, _session_temproot_identity
     global _session_temproot_generated_override, _session_temproot_parent
     global _session_original_temproot
+    global _session_receipt_identity
     if _session_temproot is not None:
         return None
     # Determine the parent: use the override path if present, else default
@@ -617,6 +619,17 @@ def install_session_temproot() -> Path | None:
             # (same dev+ino, recorded below); both release paths
             # recognize it by that identity and unlink it there.
             created[CREATION_RECEIPT_NAME] = created["creation-receipt.json.tmp"]
+            # F26 publication variant 5 (Codex): a same-UID actor can
+            # replace the tmp between the write and this link — the link
+            # would publish the REPLACEMENT as this session's receipt.
+            # The published entry must hold the created inode.
+            published = os.lstat(CREATION_RECEIPT_NAME, dir_fd=wrapper_fd)
+            if (published.st_dev, published.st_ino) != created["creation-receipt.json.tmp"]:
+                raise OSError(
+                    2,
+                    "published receipt does not match the created receipt "
+                    "inode (the tmp was substituted after creation)",
+                )
         except OSError as establishment_error:
             released, restoration_outcome = _self_release_new_wrapper(
                 candidate, parent, identity, created
@@ -654,6 +667,7 @@ def install_session_temproot() -> Path | None:
         _session_temproot_identity = identity
         _session_temproot_parent = parent
         _session_temproot_generated_override = True
+        _session_receipt_identity = created[CREATION_RECEIPT_NAME]
         os.environ["PYTEST_DEBUG_TEMPROOT"] = str(candidate)
         # Create-then-check (race-authoritative): the exclusive mkdir
         # committed this session's wrapper, so the count now includes it.
@@ -742,6 +756,7 @@ def release_session_temproot() -> bool:
     global _session_temproot, _session_temproot_identity
     global _session_temproot_generated_override, _session_temproot_parent
     global _session_original_temproot
+    global _session_receipt_identity
     wrapper = _session_temproot
     identity = _session_temproot_identity
     parent = _session_temproot_parent
@@ -750,6 +765,7 @@ def release_session_temproot() -> bool:
         global _session_temproot, _session_temproot_identity
         global _session_temproot_generated_override, _session_temproot_parent
         global _session_original_temproot
+        global _session_receipt_identity
         if _session_temproot_generated_override and os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(
             wrapper
         ):
@@ -762,6 +778,7 @@ def release_session_temproot() -> bool:
         _session_temproot_parent = None
         _session_original_temproot = None
         _session_temproot_generated_override = False
+        _session_receipt_identity = None
         print(
             f"mikrus-mcp session temproot retained (not removed): {reason}; "
             f"wrapper path: {wrapper}; device: {identity[0]}; inode: {identity[1]}; "
@@ -856,6 +873,26 @@ def release_session_temproot() -> bool:
                             if not stat.S_ISREG(receipt_stat.st_mode):
                                 mutation_error = (
                                     f"creation receipt is not a regular file: {entry.name}"
+                                )
+                                break
+                            if (
+                                _session_receipt_identity is not None
+                                and (
+                                    receipt_stat.st_dev,
+                                    receipt_stat.st_ino,
+                                )
+                                != _session_receipt_identity
+                            ):
+                                # F26 variant 5: the receipt was replaced
+                                # after this session published it — the
+                                # current file is foreign content.
+                                mutation_error = (
+                                    "creation receipt substituted after "
+                                    "publication (creation inode device "
+                                    f"{_session_receipt_identity[0]}, inode "
+                                    f"{_session_receipt_identity[1]}; now "
+                                    f"device {receipt_stat.st_dev}, inode "
+                                    f"{receipt_stat.st_ino})"
                                 )
                                 break
                             receipt_fd = os.open(
@@ -1122,6 +1159,7 @@ def release_session_temproot() -> bool:
     _session_temproot = None
     _session_temproot_identity = None
     _session_temproot_parent = None
+    _session_receipt_identity = None
     if _session_temproot_generated_override:
         # Restore only what this session itself set: an operator who
         # changed PYTEST_DEBUG_TEMPROOT mid-session keeps their new value.

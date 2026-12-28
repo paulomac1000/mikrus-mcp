@@ -2886,3 +2886,101 @@ def test_publication_cleanup_verifies_tmp_creation_identity(
         os.environ.update(saved_env)
         if wrapper is not None and wrapper.exists():
             shutil.rmtree(wrapper, ignore_errors=True)
+
+
+def test_publication_verifies_published_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F26 publication variant 5 (Codex 5077484588 follow-up 5): a
+    same-UID actor replaces the temporary receipt with a regular file
+    after the write finishes but before os.link — publication must
+    verify the published entry holds the created inode and refuse with
+    retention instead of admitting a wrapper whose receipt is foreign
+    content."""
+    import conftest
+    from conftest import install_session_temproot
+
+    parent = tmp_path / "published-inode-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+        getattr(conftest, "_session_receipt_identity", None),
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    if hasattr(conftest, "_session_receipt_identity"):
+        conftest._session_receipt_identity = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper: Path | None = None
+    real_link = os.link
+    foreign_bytes = b'{"substituted-before-link": true}\n'
+    try:
+
+        def replacing_link(src, dst, *args, **kwargs):
+            if (
+                Path(str(src)).name == "creation-receipt.json.tmp"
+                and Path(str(dst)).name == "creation-receipt.json"
+                and "dst_dir_fd" in kwargs
+            ):
+                # The foreign actor substitutes the tmp right before the
+                # publication link.
+                dst_fd = kwargs["dst_dir_fd"]
+                real_unlink_local = os.unlink
+                real_unlink_local("creation-receipt.json.tmp", dir_fd=dst_fd)
+                sfd = os.open(
+                    "creation-receipt.json.tmp",
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                    dir_fd=dst_fd,
+                )
+                try:
+                    os.write(sfd, foreign_bytes)
+                finally:
+                    os.close(sfd)
+            return real_link(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "link", replacing_link)
+        raised: Exception | None = None
+        try:
+            wrapper = install_session_temproot()
+        except Exception as exc:  # noqa: BLE001 - classified refusals are asserted below
+            raised = exc
+        monkeypatch.setattr(os, "link", real_link)
+        from conftest import WrapperBudgetExhausted
+
+        assert isinstance(raised, WrapperBudgetExhausted), (
+            f"publication of a substituted tmp must refuse: {raised!r}"
+        )
+        message = str(raised)
+        assert "published receipt does not match" in message
+        retained = getattr(raised, "retained_path", None)
+        assert retained is not None, f"the wrapper must be retained: {message!r}"
+        wrapper = Path(retained)
+        assert wrapper.is_dir()
+        # The foreign content survived untouched at BOTH names.
+        assert (wrapper / "creation-receipt.json.tmp").read_bytes() == foreign_bytes
+        assert (wrapper / "creation-receipt.json").read_bytes() == foreign_bytes
+        # Nothing was claimed as published/verified.
+        assert "rolled back (nothing retained)" not in message
+    finally:
+        monkeypatch.setattr(os, "link", real_link)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+            conftest._session_receipt_identity,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
