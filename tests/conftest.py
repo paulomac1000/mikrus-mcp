@@ -131,6 +131,15 @@ def _detach_session_state(wrapper: Path | None) -> None:
     _session_temproot_generated_override = False
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Complete write: os.write may write partially (e.g. RLIMIT_FSIZE);
+    the custody receipt must never be published truncated."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
 def _count_owned_wrappers(
     root: Path,
     *,
@@ -193,11 +202,17 @@ def _self_release_new_wrapper(candidate: Path, parent: Path, identity: tuple[int
             return False  # not the just-created empty state: retain
         # Read the custody receipt BEFORE removing anything: if the final
         # rmdir fails, the evidence is restored (F20/CodeRabbit 7520).
+        # The entry type is checked with lstat BEFORE opening so a FIFO
+        # (or any non-regular entry) cannot block the open; O_NONBLOCK is
+        # applied defensively as well.
         receipt_data: bytes | None = None
         if CREATION_RECEIPT_NAME in content:
+            receipt_stat = os.lstat(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
+            if not stat.S_ISREG(receipt_stat.st_mode):
+                return False
             receipt_fd = os.open(
                 CREATION_RECEIPT_NAME,
-                os.O_RDONLY | os.O_NOFOLLOW,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                 dir_fd=candidate_fd,
             )
             try:
@@ -222,7 +237,7 @@ def _self_release_new_wrapper(candidate: Path, parent: Path, identity: tuple[int
                     dir_fd=candidate_fd,
                 )
                 try:
-                    os.write(restored, receipt_data)
+                    _write_all(restored, receipt_data)
                 finally:
                     os.close(restored)
             except OSError:
@@ -236,19 +251,28 @@ def _self_release_new_wrapper(candidate: Path, parent: Path, identity: tuple[int
         # Re-verify the PATHNAME binding through the canonical parent
         # descriptor: a rename-and-replace swap would otherwise leave the
         # held descriptor pointing at the (moved) original while the
-        # rmdir below deleted the foreign replacement.
-        bound = os.lstat(candidate.name, dir_fd=parent_fd)
+        # rmdir below deleted the foreign replacement. Every failure here
+        # restores the custody receipt before returning False.
+        try:
+            bound = os.lstat(candidate.name, dir_fd=parent_fd)
+        except OSError:
+            _restore_receipt()
+            return False
         if (bound.st_dev, bound.st_ino) != identity:
             _restore_receipt()
             return False
         try:
             os.rmdir(candidate.name, dir_fd=parent_fd)
         except OSError:
-            pass
+            # The wrapper may have been renamed after the final identity
+            # check — removal did NOT succeed, so the wrapper must be
+            # reported as retained (never as released).
+            _restore_receipt()
+            return False
         try:
             os.lstat(candidate.name, dir_fd=parent_fd)
         except FileNotFoundError:
-            return True  # positive absence readback (verified removal)
+            return True  # positive absence readback (verified removal) (verified removal)
         # Removal did not complete: restore custody evidence.
         _restore_receipt()
         return False
@@ -368,7 +392,7 @@ def install_session_temproot() -> Path | None:
                 dir_fd=wrapper_fd,
             )
             try:
-                os.write(receipt_tmp_fd, json.dumps(receipt).encode())
+                _write_all(receipt_tmp_fd, json.dumps(receipt).encode())
             finally:
                 os.close(receipt_tmp_fd)
             os.replace(
@@ -720,6 +744,39 @@ def release_session_temproot() -> bool:
                             mutation_error = f"creation receipt substituted: {name}"
                             break
                         os.unlink(name, dir_fd=wfd)
+                    if mutation_error is None:
+                        # Re-verify the PATHNAME binding through the
+                        # canonical parent descriptor after the receipt
+                        # unlink: a rename-and-replace swap would
+                        # otherwise make this rmdir delete the foreign
+                        # replacement while the moved original lost its
+                        # custody receipt. On mismatch, restore the
+                        # receipt through the held wrapper descriptor
+                        # and retain everything.
+                        try:
+                            bound = os.lstat(wrapper.name, dir_fd=parent_fd)
+                        except OSError:
+                            bound = None
+                        if bound is None or (bound.st_dev, bound.st_ino) != identity:
+                            try:
+                                for name, wfd, _dev, _ino, data in receipt_unlinks:
+                                    restored_fd = os.open(
+                                        name,
+                                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                        0o600,
+                                        dir_fd=wfd,
+                                    )
+                                    try:
+                                        _write_all(restored_fd, data)
+                                    finally:
+                                        os.close(restored_fd)
+                            except OSError:
+                                pass
+                            mutation_error = (
+                                "wrapper binding changed after receipt unlink; "
+                                "custody receipt restored into the held "
+                                "wrapper and both directories retained"
+                            )
                     if mutation_error is not None:
                         pass
                     else:
@@ -737,7 +794,7 @@ def release_session_temproot() -> bool:
                                         dir_fd=wfd,
                                     )
                                     try:
-                                        os.write(restored_fd, data)
+                                        _write_all(restored_fd, data)
                                     finally:
                                         os.close(restored_fd)
                                 restore_note = "custody receipt restored; "

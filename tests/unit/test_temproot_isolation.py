@@ -1166,12 +1166,15 @@ def test_reclaim_refuses_missing_or_invalid_receipt(tmp_path: Path, child_tempro
     assert reported.is_dir()
 
 
-def test_self_release_refuses_rename_and_replace_swap(tmp_path: Path, child_temproot: Path) -> None:
-    """Codex P2 5069749707: if the wrapper is renamed and its basename is
-    replaced after the binding check, the rmdir through the parent would
-    delete the foreign replacement. The helper must re-verify the
-    pathname binding through the parent descriptor, restore the custody
-    receipt into the (moved) original, and retain both directories."""
+def test_self_release_refuses_rename_and_replace_swap(
+    tmp_path: Path, child_temproot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2 5069749707 + 5069918842: the rename-and-replace swap is
+    injected AFTER descriptor verification (via an os.scandir hook), so
+    the helper's early checks all pass and the final pathname binding
+    re-check is what must refuse — re-verifying the binding through the
+    parent descriptor, restoring the custody receipt into the (moved)
+    original, and retaining both directories."""
     import conftest
 
     parent = child_temproot / "swap-parent"
@@ -1195,15 +1198,28 @@ def test_self_release_refuses_rename_and_replace_swap(tmp_path: Path, child_temp
         wrapper = install_session_temproot()
         assert wrapper is not None
         identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
-        # Swap: move the wrapper away, put an empty replacement at the
-        # recorded pathname.
-        kept = parent / f"{wrapper.name}-moved"
-        wrapper.rename(kept)
-        replacement = parent / wrapper.name
-        replacement.mkdir()
+        # Swap injected AFTER descriptor verification: the os.scandir
+        # hook (called during the helper's content listing) renames the
+        # wrapper away and plants an empty replacement at the recorded
+        # pathname — so the helper's final pathname binding re-check is
+        # what must refuse (Codex 5069918842: renaming before the call
+        # let the first binding check refuse and never reached it).
+        real_scandir = os.scandir
+
+        def swapping_scandir(fd):
+            result = real_scandir(fd)
+            kept = parent / f"{wrapper.name}-moved"
+            if not kept.exists():
+                wrapper.rename(kept)
+                (parent / wrapper.name).mkdir()
+            return result
+
+        monkeypatch.setattr(os, "scandir", swapping_scandir)
         assert _self_release_new_wrapper(wrapper, parent, identity) is False
         # The foreign replacement at the original pathname survived; the
         # original (moved) directory got its custody receipt restored.
+        replacement = parent / wrapper.name
+        kept = parent / f"{wrapper.name}-moved"
         assert replacement.is_dir()
         assert kept.is_dir()
         assert (kept / "creation-receipt.json").is_file()
