@@ -1525,12 +1525,17 @@ def test_self_release_case_b_rmdir_and_restoration_fail(
             f"Case B outcome must report restoration failure: {outcome!r}"
         )
         assert "injected ENOSPC" in outcome
-        # The restoration failure removes the PARTIAL receipt file (the
-        # session's own just-created artifact within its own verified
-        # wrapper), so the truthful disposition is: retained wrapper with
-        # NO usable receipt.
+        # F26 final (supersedes the previous automatic-removal
+        # requirement): the restoration failure RETAINS the partial
+        # receipt content as unverified — no cleanup unlink is attempted.
         assert wrapper.is_dir()
-        assert not (wrapper / "creation-receipt.json").exists()
+        assert (wrapper / "creation-receipt.json").is_file(), (
+            "partial receipt content must be retained after restoration failure"
+        )
+        assert "not deleted" in outcome, (
+            f"outcome must state the partial was not deleted: {outcome!r}"
+        )
+        assert "removed" not in outcome
     finally:
         monkeypatch.setattr(os, "rmdir", real_rmdir)
         monkeypatch.setattr(conftest, "_write_all", real_write)
@@ -1979,15 +1984,18 @@ def test_restoration_never_deletes_foreign_sentinel_at_receipt_name(
             shutil.rmtree(wrapper, ignore_errors=True)
 
 
-def test_restoration_cleanup_failure_is_reported_not_claimed_removed(
+def test_restoration_failure_attempts_no_cleanup_unlink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F26 truthfulness: when the OWNED partial receipt cleanup unlink
-    FAILS, the outcome must report the receipt REMAINS — never claim
-    "partial receipt removed"."""
+    """F26 final (check-to-mutation window): between the handler's
+    identity lstat and the pathname unlink, a rename-and-replace makes
+    the unlink delete a foreign sentinel. Identity verification cannot
+    make a LATER pathname unlink identity-conditioned, so the failed-
+    restoration path must attempt NO cleanup unlink at all and retain
+    the partial content as unverified."""
     import conftest
 
-    parent = tmp_path / "unlinkfail-parent"
+    parent = tmp_path / "no-cleanup-parent"
     parent.mkdir()
     saved = (
         conftest._session_temproot,
@@ -2006,6 +2014,10 @@ def test_restoration_cleanup_failure_is_reported_not_claimed_removed(
     wrapper = None
     real_rmdir = os.rmdir
     real_unlink = os.unlink
+    receipt_unlink_calls = 0
+    cleanup_unlink_attempted = False
+    foreign_bytes = b'{"swapped-in-during-cleanup-window": true}\n'
+    sentinel_state: dict[str, object] = {}
     try:
         wrapper = install_session_temproot()
         assert wrapper is not None
@@ -2017,40 +2029,137 @@ def test_restoration_cleanup_failure_is_reported_not_claimed_removed(
         def enospc_write(fd, data):
             raise OSError(28, "injected ENOSPC during restoration")
 
-        cleanup_attempts: list[str] = []
-        receipt_unlink_calls = 0
-
-        def failing_cleanup_unlink(path, **kwargs):
-            nonlocal receipt_unlink_calls
+        def window_unlink(path, **kwargs):
+            nonlocal receipt_unlink_calls, cleanup_unlink_attempted
             if Path(str(path)).name != "creation-receipt.json":
                 return real_unlink(path, **kwargs)
             receipt_unlink_calls += 1
             if receipt_unlink_calls == 1:
-                # #1 is the helper's OWN receipt unlink — must succeed so
-                # the restoration path actually creates an owned partial.
+                # #1 is the helper's OWN receipt unlink (legitimate
+                # creation custody) — must succeed so the restoration
+                # path actually creates an owned partial.
                 return real_unlink(path, **kwargs)
-            cleanup_attempts.append(Path(str(path)).name)
-            raise OSError(1, "injected cleanup unlink failure")
+            # #2 is the handler's cleanup unlink. Reproduce the
+            # supervisor's check-to-mutation window: swap the pathname
+            # AFTER the handler's identity verification, then unlink.
+            cleanup_unlink_attempted = True
+            receipt = wrapper / "creation-receipt.json"
+            os.rename(receipt, wrapper / "creation-receipt.json.moved-away")
+            sfd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(sfd, foreign_bytes)
+            finally:
+                os.close(sfd)
+            st = os.lstat(receipt)
+            sentinel_state["dev"] = st.st_dev
+            sentinel_state["ino"] = st.st_ino
+            return real_unlink(path, **kwargs)
 
         monkeypatch.setattr(os, "rmdir", failing_rmdir)
-        monkeypatch.setattr(os, "unlink", failing_cleanup_unlink)
+        monkeypatch.setattr(os, "unlink", window_unlink)
         monkeypatch.setattr(conftest, "_write_all", enospc_write)
         released, outcome = _self_release_new_wrapper(wrapper, parent, identity)
         monkeypatch.setattr(os, "rmdir", real_rmdir)
         monkeypatch.setattr(os, "unlink", real_unlink)
         assert released is False
-        assert cleanup_attempts == ["creation-receipt.json"], (
-            f"cleanup must have been attempted exactly once for the "
-            f"owned partial: {cleanup_attempts!r}"
+        # PRIMARY: no cleanup unlink after restoration failure.
+        assert not cleanup_unlink_attempted, (
+            f"F26 final: the failed-restoration path still attempted a "
+            f"pathname cleanup unlink (receipt-name unlinks: "
+            f"{receipt_unlink_calls})"
         )
-        assert "partial receipt removed" not in outcome, (
-            f"unlink FAILED; outcome must not claim removal: {outcome!r}"
+        assert receipt_unlink_calls == 1, (
+            f"exactly the helper's own receipt unlink may occur: {receipt_unlink_calls}"
         )
-        assert "REMAINS" in outcome, f"outcome must report the receipt remains: {outcome!r}"
-        assert (wrapper / "creation-receipt.json").is_file()
+        # The partial content created by this attempt is RETAINED.
+        assert (wrapper / "creation-receipt.json").is_file(), (
+            "partial receipt content must be retained after restoration failure"
+        )
+        # Truthful outcome: no removal claim, unverified disposition.
+        assert "removed" not in outcome, f"outcome must not claim any removal: {outcome!r}"
+        assert "UNVERIFIED" in outcome, (
+            f"outcome must report the retained partial as unverified: {outcome!r}"
+        )
+        assert "not deleted" in outcome
     finally:
         monkeypatch.setattr(os, "rmdir", real_rmdir)
         monkeypatch.setattr(os, "unlink", real_unlink)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
+
+
+def test_restoration_observation_failure_reports_unknown_not_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F26 final (false absence): an OSError observing the receipt
+    pathname (injected PermissionError) must never be converted into an
+    absence claim. Failed observation is UNKNOWN."""
+    import conftest
+
+    parent = tmp_path / "unknown-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper = None
+    real_rmdir = os.rmdir
+    real_lstat = os.lstat
+    try:
+        wrapper = install_session_temproot()
+        assert wrapper is not None
+        identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
+
+        def failing_rmdir(path, **kwargs):
+            raise OSError(131, "injected rmdir failure")
+
+        def enospc_write(fd, data):
+            raise OSError(28, "injected ENOSPC during restoration")
+
+        receipt_lstat_calls = 0
+
+        def counting_lstat(path, **kwargs):
+            nonlocal receipt_lstat_calls
+            if Path(str(path)).name == "creation-receipt.json" and "dir_fd" in kwargs:
+                receipt_lstat_calls += 1
+                if receipt_lstat_calls == 3:
+                    # #3 is the handler's post-failure observation.
+                    raise PermissionError(13, "injected observation failure")
+            return real_lstat(path, **kwargs)
+
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        monkeypatch.setattr(os, "lstat", counting_lstat)
+        monkeypatch.setattr(conftest, "_write_all", enospc_write)
+        released, outcome = _self_release_new_wrapper(wrapper, parent, identity)
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "lstat", real_lstat)
+        assert released is False
+        assert "no longer exists" not in outcome, (
+            f"failed observation must never be reported as absence: {outcome!r}"
+        )
+        assert "RESTORATION FAILED" in outcome
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "lstat", real_lstat)
         (
             conftest._session_temproot,
             conftest._session_temproot_identity,

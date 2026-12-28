@@ -291,6 +291,13 @@ procedure:
      own top-level `creation-receipt.json` regular file (validated
      against the directory identity as above), and pytest's own
      test-artifact entries inside numbered directories.
+   * FAILED RESTORATION CONTENT: a wrapper whose restoration failed may
+     contain incomplete or substituted receipt content retained as
+     UNVERIFIED (the session never deletes its own partial restoration
+     output — a pathname unlink can never be identity-conditioned, and
+     failed observation is UNKNOWN, not absence). Such content is
+     evidence, not deletion authority: reclaim it only under the same
+     exact-identity verification as the wrapper itself.
    * UNCERTAINTY = RETAIN: if ownership cannot be established or any
      condition is inconclusive, do NOT remove that wrapper. Unknown
      entries mean unknown ownership.

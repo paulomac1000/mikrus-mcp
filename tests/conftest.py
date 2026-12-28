@@ -270,11 +270,13 @@ def _self_release_new_wrapper(
                     dir_fd=candidate_fd,
                 )
                 # From this point the partial receipt file was created by
-                # THIS invocation (F26: cleanup authority is bound to
-                # actual creation, never to the pathname). Capture the
-                # exact identity so cleanup can verify the pathname still
-                # holds THIS invocation's partial (P2: a rename-and-
-                # replace during restoration must never be deleted).
+                # THIS invocation (F26: the create/retain boundary is
+                # bound to actual creation, never to the pathname).
+                # Capture the exact identity so the SUCCESS path can
+                # verify the pathname still holds THIS invocation's
+                # restored file before claiming "restored and verified"
+                # (a rename-and-replace during restoration must never be
+                # reported as verified custody evidence).
                 fd_stat = os.fstat(restored_fd)
                 owned_identity = (fd_stat.st_dev, fd_stat.st_ino)
                 created_here = True
@@ -286,37 +288,24 @@ def _self_release_new_wrapper(
                     raise OSError(2, "restored receipt pathname was replaced during restoration")
                 return "custody receipt restored and verified"
             except OSError as restore_error:
-                if created_here and owned_identity is not None:
-                    try:
-                        now = os.lstat(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
-                    except OSError:
-                        now = None
-                    if now is not None and (now.st_dev, now.st_ino) == owned_identity:
-                        # The pathname still holds THIS invocation's
-                        # partial — remove it and report the ACTUAL
-                        # result (never claim removal when unlink fails).
-                        try:
-                            os.unlink(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
-                            cleanup = "partial receipt removed"
-                        except OSError as unlink_error:
-                            cleanup = (
-                                "partial receipt REMAINS at the receipt "
-                                f"pathname (unlink failed: {unlink_error!r})"
-                            )
-                    elif now is None:
-                        cleanup = (
-                            "the partial receipt created by this "
-                            "invocation no longer exists at the pathname; "
-                            "nothing was deleted"
-                        )
-                    else:
-                        cleanup = (
-                            "the receipt pathname was replaced during "
-                            "restoration by a different file (device "
-                            f"{now.st_dev}, inode {now.st_ino}); it was "
-                            "NOT created by this invocation and was left "
-                            "untouched"
-                        )
+                if created_here:
+                    # F26 final: failed restoration RETAINS all partial
+                    # content — NO cleanup unlink is attempted. An
+                    # identity check cannot make a LATER pathname unlink
+                    # identity-conditioned (the check-to-mutation window:
+                    # a rename-and-replace between the lstat and the
+                    # unlink would make the unlink delete the substitute),
+                    # and an observation failure must never be reported
+                    # as absence (failed observation is UNKNOWN, not
+                    # absence). The retained wrapper keeps its partial
+                    # receipt content as unverified; recovery happens
+                    # only through the documented exact-identity runbook.
+                    cleanup = (
+                        "the partial receipt content created by this "
+                        "restoration attempt is RETAINED at the receipt "
+                        "pathname as UNVERIFIED (identity uncertain); it "
+                        "was not deleted"
+                    )
                 elif isinstance(restore_error, FileExistsError):
                     # F26: a file at the receipt pathname already exists
                     # and was NOT created by this invocation — it is
