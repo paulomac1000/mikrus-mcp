@@ -2574,3 +2574,104 @@ def test_admission_rollback_never_deletes_foreign_tmp_file(
         os.environ.update(saved_env)
         if wrapper is not None and wrapper.exists():
             shutil.rmtree(wrapper, ignore_errors=True)
+
+
+def test_receipt_publication_never_replaces_foreign_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F26 publication variant (Codex 5077484588 follow-up): a same-UID
+    actor creates creation-receipt.json inside the fresh wrapper while
+    the admission is publishing its receipt. The publication must not
+    REPLACE foreign content (os.replace silently overwrites it); the
+    wrapper must be retained with the foreign receipt untouched."""
+    import conftest
+    from conftest import install_session_temproot
+
+    parent = tmp_path / "foreign-receipt-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper: Path | None = None
+    real_replace = os.replace
+    real_link = os.link
+    real_open = os.open
+    foreign_bytes = b'{"foreign-receipt-precreated": true}\n'
+    try:
+
+        def injecting(path, src, dst, *args, **kwargs):
+            # The publication step (replace on the defective code, link
+            # after the fix): inject the foreign receipt at the
+            # destination pathname, then delegate to the real call.
+            if Path(str(dst)).name == "creation-receipt.json" and "dst_dir_fd" in kwargs:
+                fd = real_open(
+                    "creation-receipt.json",
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                    dir_fd=kwargs["dst_dir_fd"],
+                )
+                try:
+                    os.write(fd, foreign_bytes)
+                finally:
+                    os.close(fd)
+
+            if path is os.replace:
+                return real_replace(src, dst, *args, **kwargs)
+            return real_link(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "replace", lambda s, d, **kw: injecting(os.replace, s, d, **kw))
+        monkeypatch.setattr(os, "link", lambda s, d, **kw: injecting(os.link, s, d, **kw))
+        raised: Exception | None = None
+        try:
+            wrapper = install_session_temproot()
+        except Exception as exc:  # noqa: BLE001 - classified refusals are asserted below
+            raised = exc
+        monkeypatch.setattr(os, "replace", real_replace)
+        monkeypatch.setattr(os, "link", real_link)
+        message = ""
+        if raised is not None:
+            from conftest import WrapperBudgetExhausted
+
+            assert isinstance(raised, WrapperBudgetExhausted)
+            message = str(raised)
+            retained = getattr(raised, "retained_path", None)
+            if retained is not None:
+                wrapper = Path(retained)
+        else:
+            wrapper = conftest._session_temproot
+        assert wrapper is not None and wrapper.is_dir(), (
+            f"the wrapper was deleted instead of retained: {message!r}"
+        )
+        # The foreign receipt SURVIVED with unchanged bytes.
+        assert (wrapper / "creation-receipt.json").is_file()
+        assert (wrapper / "creation-receipt.json").read_bytes() == foreign_bytes, (
+            "the publication replaced foreign content with this session's receipt"
+        )
+        assert "rolled back (nothing retained)" not in message, (
+            f"foreign content was consumed yet a clean release was claimed: {message!r}"
+        )
+    finally:
+        monkeypatch.setattr(os, "replace", real_replace)
+        monkeypatch.setattr(os, "link", real_link)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)

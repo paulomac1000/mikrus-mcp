@@ -567,13 +567,23 @@ def install_session_temproot() -> Path | None:
                 _write_all(receipt_tmp_fd, json.dumps(receipt).encode())
             finally:
                 os.close(receipt_tmp_fd)
-            os.replace(
+            # F26 publication variant (Codex): os.replace silently
+            # OVERWRITES whatever a same-UID actor placed at the receipt
+            # pathname before publication. Hardlink the tmp into place
+            # instead — link is create-if-absent, so a pre-existing
+            # foreign receipt fails the publication (FileExistsError)
+            # and is later retained untouched by the rollback instead of
+            # being consumed. The tmp remains this session's own file.
+            os.link(
                 "creation-receipt.json.tmp",
                 CREATION_RECEIPT_NAME,
                 src_dir_fd=wrapper_fd,
                 dst_dir_fd=wrapper_fd,
+                follow_symlinks=False,
             )
-            created_names = {CREATION_RECEIPT_NAME}
+            created_names.add(CREATION_RECEIPT_NAME)
+            os.unlink("creation-receipt.json.tmp", dir_fd=wrapper_fd)
+            created_names.discard("creation-receipt.json.tmp")
         except OSError as establishment_error:
             released, restoration_outcome = _self_release_new_wrapper(
                 candidate, parent, identity, frozenset(created_names)
