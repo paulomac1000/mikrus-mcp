@@ -162,8 +162,15 @@ def _count_owned_wrappers(
         candidate = root / name
         try:
             observed = stat_fn(candidate)
+        except FileNotFoundError:
+            continue  # genuinely disappeared: not budget-relevant
         except OSError:
-            continue  # unobservable entry: not adopted, not counted
+            # Unobservable matching entry: counted CONSERVATIVELY — an
+            # unresolved observation failure never infers available
+            # budget capacity (accounting classification is not deletion
+            # authority).
+            count += 1
+            continue
         if not stat.S_ISDIR(observed.st_mode):
             continue
         if observed.st_uid != euid:
@@ -226,8 +233,15 @@ def _self_release_new_wrapper(candidate: Path, parent: Path, identity: tuple[int
         for name in content:
             os.unlink(name, dir_fd=candidate_fd)
 
+        restore_note = "custody receipt absent (never published)"
+
         def _restore_receipt() -> None:
+            # F20 truthful restoration: writes the receipt back through
+            # the verified descriptor and VERIFIES it; updates the
+            # closure's restore_note with the actual outcome.
+            nonlocal restore_note
             if receipt_data is None:
+                restore_note = "custody receipt absent (never published)"
                 return
             try:
                 restored = os.open(
@@ -238,10 +252,19 @@ def _self_release_new_wrapper(candidate: Path, parent: Path, identity: tuple[int
                 )
                 try:
                     _write_all(restored, receipt_data)
+                    verify = os.lstat(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
+                    if not stat.S_ISREG(verify.st_mode):
+                        raise OSError(2, "restored receipt is not a regular file")
                 finally:
                     os.close(restored)
-            except OSError:
-                pass
+                restore_note = "custody receipt restored and verified"
+            except OSError as restore_error:
+                restore_note = (
+                    "custody receipt RESTORATION FAILED "
+                    f"({restore_error!r}) — the retained wrapper is at "
+                    "the reported pathname without a receipt; treat it "
+                    "as unverified"
+                )
 
         # Identity re-check on the descriptor right before removal.
         fst = os.fstat(candidate_fd)
@@ -326,12 +349,17 @@ def install_session_temproot() -> Path | None:
             "(no wrapper created). This is an environment precondition "
             "failure, not a product test failure."
         ) from error
-    if pre_count > MAX_SESSION_WRAPPERS:
+    # F07 full-budget pre-check: refuse BEFORE creating anything when the
+    # budget is already full (>= — an at-budget state admits no further
+    # session), so no mkdir or receipt publication happens for an attempt
+    # that cannot be admitted. The post-create check below remains the
+    # race-authoritative decision for sessions that pass this boundary.
+    if pre_count >= MAX_SESSION_WRAPPERS:
         raise WrapperBudgetExhausted(
             f"ENVIRONMENT-ADMISSION: {pre_count} "
             f"{SESSION_TEMPROOT_PREFIX}* session wrappers under {parent} "
-            f"exceed the retention budget ({MAX_SESSION_WRAPPERS}); no "
-            "wrapper was created. The budget bounds retained evidence "
+            f"have reached the retention budget ({MAX_SESSION_WRAPPERS}); "
+            "no wrapper was created. The budget bounds retained evidence "
             "from failing/interrupted sessions plus active sessions. "
             "Release wrappers you own per docs/ci-troubleshooting.md "
             "section 5 (exact-identity verification). This is an "
@@ -367,16 +395,36 @@ def install_session_temproot() -> Path | None:
         # descriptor-anchored (the wrapper fd is identity-verified, the
         # tmp receipt is created O_EXCL|O_NOFOLLOW through it, and the
         # replace is dir_fd-bound), so a pathname swap cannot direct the
-        # write outside the wrapper. Publication failure is handled
-        # without losing wrapper custody: the just-created wrapper is
-        # safely released, or retained with its identity reported (F20).
-        wrapper_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        # write outside the wrapper.
+        #
+        # F18 transaction boundary: the WHOLE post-mkdir establishment
+        # (descriptor acquisition, receipt tmp creation, write,
+        # publication) is one try/except — no OSError escapes into the
+        # generic handler while a just-created wrapper exists. Rollback
+        # policy per real state: established identity → identity-bound
+        # self-release attempted (released → re-raise as classified
+        # environment refusal; not releasable → retained with known
+        # identity); identity uncertain/substituted → NOTHING is deleted,
+        # the resource is retained and the uncertainty is reported.
+        wrapper_fd: int | None = None
         try:
+            wrapper_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             fd_stat = os.fstat(wrapper_fd)
             if (fd_stat.st_dev, fd_stat.st_ino) != identity:
-                raise OSError(
-                    f"substituted after creation: {candidate} identity no "
-                    "longer matches the verified descriptor"
+                # Identity uncertain: the resource at the pathname no
+                # longer matches what this session created. Nothing may
+                # be deleted here — retain and report both identities.
+                raise WrapperBudgetExhausted(
+                    "ENVIRONMENT-ADMISSION: the resource at "
+                    f"{candidate} no longer matches the identity recorded "
+                    f"at creation (creation: device {identity[0]}, inode "
+                    f"{identity[1]}; now: device {fd_stat.st_dev}, inode "
+                    f"{fd_stat.st_ino}). Nothing was deleted — custody "
+                    "uncertainty = retain. This is an environment "
+                    "precondition failure, not a product test failure.",
+                    retained_path=str(candidate),
+                    retained_dev=fd_stat.st_dev,
+                    retained_ino=fd_stat.st_ino,
                 )
             receipt = {
                 "name": candidate.name,
@@ -401,15 +449,25 @@ def install_session_temproot() -> Path | None:
                 src_dir_fd=wrapper_fd,
                 dst_dir_fd=wrapper_fd,
             )
-        except OSError as receipt_error:
-            released = _self_release_new_wrapper(candidate, parent, identity)
-            if released:
-                raise
+        except OSError as establishment_error:
+            _detach_session_state(candidate)
+            if _self_release_new_wrapper(candidate, parent, identity):
+                # Identity-bound rollback succeeded: nothing retained —
+                # re-raise as the classified environment refusal.
+                raise WrapperBudgetExhausted(
+                    "ENVIRONMENT-ADMISSION: could not establish the owned "
+                    f"session temporary root at {candidate} "
+                    f"({establishment_error!r}); the just-created wrapper "
+                    "was rolled back (nothing retained). This is an "
+                    "environment precondition failure, not a product test "
+                    "failure."
+                ) from establishment_error
             raise WrapperBudgetExhausted(
-                "ENVIRONMENT-ADMISSION: creation-custody receipt could "
-                f"not be published for {candidate} ({receipt_error!r}); "
-                "the wrapper could not be safely self-released and is "
-                "RETAINED at that pathname "
+                "ENVIRONMENT-ADMISSION: could not establish the owned "
+                f"session temporary root at {candidate} "
+                f"({establishment_error!r}); UNRESOLVED DISPOSITION: the "
+                "just-created wrapper could not be safely rolled back and "
+                "is RETAINED at that pathname "
                 f"(device {identity[0]}, inode {identity[1]}); recover it "
                 "per docs/ci-troubleshooting.md §5 after verifying that "
                 "exact identity. This is an environment precondition "
@@ -417,9 +475,10 @@ def install_session_temproot() -> Path | None:
                 retained_path=str(candidate),
                 retained_dev=identity[0],
                 retained_ino=identity[1],
-            ) from receipt_error
+            ) from establishment_error
         finally:
-            os.close(wrapper_fd)
+            if wrapper_fd is not None:
+                os.close(wrapper_fd)
         _session_temproot = candidate
         _session_temproot_identity = identity
         _session_temproot_parent = parent
@@ -784,7 +843,13 @@ def release_session_temproot() -> bool:
                             os.rmdir(wrapper.name, dir_fd=parent_fd)
                         except OSError as rmdir_error:
                             # Restore the custody receipt through the
-                            # verified wrapper descriptor.
+                            # verified wrapper descriptor (truthful
+                            # outcome reporting, F20).
+                            restoration_outcome = (
+                                "custody receipt RESTORATION FAILED "
+                                "(receipt absent) — retained wrapper has "
+                                "NO receipt"
+                            )
                             try:
                                 for name, wfd, _dev, _ino, data in receipt_unlinks:
                                     restored_fd = os.open(
@@ -795,15 +860,24 @@ def release_session_temproot() -> bool:
                                     )
                                     try:
                                         _write_all(restored_fd, data)
+                                        verified = os.lstat(name, dir_fd=wfd)
+                                        if not stat.S_ISREG(verified.st_mode):
+                                            raise OSError(
+                                                2,
+                                                "restored receipt is not a regular file",
+                                            )
                                     finally:
                                         os.close(restored_fd)
-                                restore_note = "custody receipt restored; "
-                            except OSError:
-                                restore_note = "custody receipt RESTORATION FAILED; "
+                                restoration_outcome = "custody receipt restored and verified"
+                            except OSError as restore_error:
+                                restoration_outcome = (
+                                    f"custody receipt RESTORATION FAILED ({restore_error!r})"
+                                )
                             mutation_error = (
-                                f"{restore_note}wrapper removal failed "
-                                f"({rmdir_error!r}); RETAINED at its "
-                                "pathname with the recorded identity"
+                                f"wrapper removal failed "
+                                f"({rmdir_error!r}); {restoration_outcome}; "
+                                "RETAINED at its pathname with the "
+                                "recorded identity"
                             )
                 if mutation_error is None:
                     try:

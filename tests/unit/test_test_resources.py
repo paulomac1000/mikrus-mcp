@@ -30,6 +30,7 @@ from conftest import (
     SESSION_TEMPROOT_PREFIX,
     inode_admission_failure,
     install_session_temproot,
+    release_session_temproot,
 )
 from test_temproot_isolation import _probe_body, _write_live_probe
 
@@ -851,38 +852,19 @@ def test_informational_invocation_under_exhausted_budget_refuses_without_creatin
         text=True,
         timeout=120,
     )
-    # At exactly the budget, the create-then-check decision refuses and
-    # releases this session's just-created wrapper — the committed total
-    # stays at the budget. Early informational paths surface the refusal
-    # with pytest's own error code (the -p plugin forces configure to
-    # run, and the Exit from that stage maps to a generic nonzero exit);
-    # the classified ENVIRONMENT-ADMISSION text and the no-residue
-    # guarantee are the contract here. Real test-session runs keep the
-    # classified exit 4 (covered by
-    # test_lifecycle_budget_refusal_prevents_admission).
+    # At exactly the budget the read-only pre-check refuses BEFORE any
+    # wrapper is created — informational invocations consume nothing and
+    # leave no admission residue. Early informational paths surface the
+    # refusal with pytest's own error code (the -p plugin forces
+    # configure to run, and the Exit from that stage maps to a generic
+    # nonzero exit + traceback); the classified ENVIRONMENT-ADMISSION
+    # text is the contract. Real test-session runs keep the classified
+    # exit 4 (covered by test_lifecycle_budget_refusal_prevents_admission).
     assert done.returncode != 0
     assert "ENVIRONMENT-ADMISSION" in done.stdout + done.stderr
-    assert "exceed the retention budget" in done.stdout + done.stderr
-    assert "just-created wrapper was released" in done.stdout + done.stderr
+    assert "no wrapper was created" in done.stdout + done.stderr
     committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
     assert len(committed) == MAX_SESSION_WRAPPERS
-
-    # Over-budget variant (budget+1 pre-created): the read-only pre-check
-    # refuses BEFORE any wrapper is created — no admission residue.
-    (root / f"{SESSION_TEMPROOT_PREFIX}424243-1000").mkdir()
-    done_over = subprocess.run(  # noqa: S603
-        [sys.executable, "-m", "pytest", "--markers", "-p", "no:cacheprovider"],
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert done_over.returncode != 0
-    assert "ENVIRONMENT-ADMISSION" in done_over.stdout + done_over.stderr
-    assert "no wrapper was created" in done_over.stdout + done_over.stderr
-    committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
-    assert len(committed) == MAX_SESSION_WRAPPERS + 1
     for wrapper in retained:
         shutil.rmtree(wrapper, ignore_errors=True)
     shutil.rmtree(root, ignore_errors=True)
@@ -902,16 +884,35 @@ def test_over_budget_refusal_survives_failed_self_release(
     import conftest
     from conftest import (
         MAX_SESSION_WRAPPERS,
-        SESSION_TEMPROOT_PREFIX,
     )
 
     parent = tmp_path / "over-budget-root"
     parent.mkdir()
-    # Exactly at the budget: the read-only pre-check passes, the session
-    # creates its wrapper (count budget+1), and the POST-create decision
-    # refuses — exercising the self-release path under fault injection.
-    for index in range(MAX_SESSION_WRAPPERS):
-        (parent / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
+    # Exactly at the budget, the read-only pre-check now refuses without
+    # creating — so the post-create self-release boundary is reached via
+    # CONTROLLED CONCURRENT ADMISSION fault injection: the counter
+    # sequence simulates another session committing its own wrapper
+    # between this session's pre-check (3 owned) and its post-create
+    # count (5 owned). No unnecessary wrapper is created at an
+    # already-full budget. Also inject the rmdir failure so the retained
+    # disposition (not the released one) is exercised.
+    counter_sequence = iter(
+        [
+            MAX_SESSION_WRAPPERS - 1,  # pre-check: one slot left
+            MAX_SESSION_WRAPPERS + 1,  # post-create: racing session committed too
+        ]
+    )
+
+    def sequenced_counter(root, **kwargs):
+        return next(counter_sequence)
+
+    monkeypatch.setattr(conftest, "_count_owned_wrappers", sequenced_counter)
+    real_rmdir = os.rmdir
+
+    def failing_rmdir(path, **kwargs):
+        raise OSError(131, "injected self-release failure")
+
+    monkeypatch.setattr(os, "rmdir", failing_rmdir)
     saved = (
         conftest._session_temproot,
         conftest._session_temproot_identity,
@@ -926,14 +927,8 @@ def test_over_budget_refusal_survives_failed_self_release(
     conftest._session_temproot_parent = None
     conftest._session_original_temproot = None
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
-    real_rmdir = os.rmdir
-
-    def failing_rmdir(path, **kwargs):
-        raise OSError(131, "simulated self-recovery failure")
-
     wrapper = None
     try:
-        monkeypatch.setattr(os, "rmdir", failing_rmdir)
         with pytest.raises(conftest.WrapperBudgetExhausted) as excinfo:
             install_session_temproot()
         message = str(excinfo.value)
@@ -976,14 +971,25 @@ def test_configure_refusal_survives_failed_self_release_in_hook(
 
     root = tmp_path / "hook-fault-root"
     root.mkdir()
-    for index in range(MAX_SESSION_WRAPPERS):
+    # 3 pre-created owned wrappers: the read-only pre-check passes
+    # (3 < budget); the counter is INJECTED in the driver so the
+    # post-create count simulates a racing session committing its own
+    # wrapper (5 owned) — driving the REAL pytest_configure into the
+    # self-release path with the injected rmdir failure. This reaches
+    # the boundary that the full-budget pre-check now intentionally
+    # blocks from the outside.
+    for index in range(MAX_SESSION_WRAPPERS - 1):
         (root / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
     driver = f"""
 import os, sys
 import _pytest.outcomes
 from pathlib import Path
 sys.path.insert(0, {str(REPO_TESTS)!r})
+import conftest  # noqa: E402
 from conftest import pytest_configure  # noqa: E402
+
+_counter = iter([3, 5])
+conftest._count_owned_wrappers = lambda root, **kw: next(_counter)
 
 _real_rmdir = os.rmdir
 def failing_rmdir(path, **kwargs):
@@ -1026,13 +1032,14 @@ sys.exit(0)
     assert "verifying that exact identity" in combined
     assert f"device {os.stat(root).st_dev}" in combined
     # The retained wrapper still exists on disk (identity verifiable):
-    # total committed = the pre-created budget set + the driver's own
-    # retained wrapper. The driver's pid is not known to this test, so
+    # total committed = the pre-created set (MAX-1) plus the driver's own
+    # retained wrapper (the rmdir failure made self-release retain it
+    # with identity). The driver's pid is not known to this test, so
     # custody is confirmed by the count plus the receipt inside the
     # non-pre-created wrapper.
     committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
-    assert len(committed) == MAX_SESSION_WRAPPERS + 1, (
-        f"retained wrapper missing: {[p.name for p in committed]}"
+    assert len(committed) == MAX_SESSION_WRAPPERS, (
+        f"unexpected committed wrappers: {[p.name for p in committed]}"
     )
     retained_receipts = [
         p / "creation-receipt.json"
@@ -1068,7 +1075,7 @@ def test_over_budget_refusal_lifecycle_exit_is_classified(tmp_path: Path) -> Non
     assert done.returncode == 4
     assert done.returncode != 3
     assert "REFUSED ENVIRONMENT-ADMISSION" in done.stdout
-    assert "exceed the retention budget" in done.stdout
+    assert "retention budget" in done.stdout
     assert "ADMITTED" not in done.stdout
     committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
     assert len(committed) == MAX_SESSION_WRAPPERS + 1
@@ -1202,13 +1209,17 @@ def test_admission_race_discriminates_check_before_create(tmp_path: Path) -> Non
     mutated = tmp_path / "race-unsafe"
     mutated.mkdir()
     conftest_text = (REPO_TESTS / "conftest.py").read_text()
-    marker = "    if pre_count > MAX_SESSION_WRAPPERS:"
+    marker = "    if pre_count >= MAX_SESSION_WRAPPERS:"
     assert marker in conftest_text
-    # Move the budget decision BEFORE creation and DELETE the
-    # post-create check: the classic unsafe order.
+    # Unsafe check-before-create variant with a CORRECTLY ADJUSTED
+    # sequential threshold: it refuses only when the pre-count EXCEEDS
+    # the budget, so its sequential committed states match the real
+    # algorithm exactly — only the barrier-synchronized race (both
+    # children pass the check before either creates) distinguishes it
+    # from the real create-then-check.
     mutated_text = conftest_text.replace(
+        "    if pre_count >= MAX_SESSION_WRAPPERS:",
         "    if pre_count > MAX_SESSION_WRAPPERS:",
-        "    if pre_count > MAX_SESSION_WRAPPERS - 1:",
     )
     post_block_start = mutated_text.index("        # Create-then-check (race-authoritative)")
     post_block_end = mutated_text.index("        return candidate", post_block_start)
@@ -1219,4 +1230,122 @@ def test_admission_race_discriminates_check_before_create(tmp_path: Path) -> Non
         f"discriminator failed: unsafe check-before-create stayed within "
         f"budget (exits={exits}, committed={committed}) — the race "
         "regression cannot detect it"
+    )
+
+
+# --- F07: recovered clock collision regression (from C6 07edece) -----------
+
+
+def test_install_collision_retry_remeasures_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deterministic collision-retry evidence with a CONTROLLED clock
+    sequence [T, T, T+5]: the first two candidate tokens collide with the
+    pre-created wrapper, and the retry must succeed with EXACTLY the
+    newly measured value T+5. An arithmetic-inflation implementation
+    (T+1 after collision) would produce a different token and fail this
+    test; the uncontrolled real clock could also skip the collision
+    entirely, which this sequence excludes."""
+    import conftest
+
+    first_token = 1_700_000_000_000
+    clock_sequence = iter([first_token, first_token, first_token + 5])
+    monkeypatch.setattr(conftest, "_creation_clock", lambda: next(clock_sequence))
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(tmp_path)
+    wrapper = None
+    pre_created = tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{first_token}"
+    try:
+        pre_created.mkdir()
+        wrapper = install_session_temproot()
+        assert wrapper is not None and wrapper.exists()
+        assert wrapper != pre_created, "collision must not adopt the pre-created name"
+        wrapper_token = int(wrapper.name[len(SESSION_TEMPROOT_PREFIX) :].split("-", 1)[1])
+        # EXACT equality: re-measurement yields T+5; arithmetic inflation
+        # after the FIRST collision would yield T+1 — both intermediate
+        # collisions used the frozen T, so inflation never escapes.
+        assert wrapper_token == first_token + 5
+        assert release_session_temproot() is True
+        assert not os.path.lexists(wrapper)
+    finally:
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and os.path.lexists(wrapper):
+            shutil.rmtree(wrapper, ignore_errors=True)
+        shutil.rmtree(pre_created, ignore_errors=True)
+        if wrapper is not None and os.path.lexists(wrapper):
+            shutil.rmtree(wrapper, ignore_errors=True)
+
+
+def test_budget_count_unobservable_entry_counts_conservatively(tmp_path: Path) -> None:
+    """F07 supervisor counterexample: an owned-format entry whose stat
+    fails with a non-FileNotFoundError error (PermissionError etc.) is
+    UNOBSERVABLE — counted conservatively rather than silently skipped,
+    so an unresolved observation never infers available budget capacity.
+    Genuinely disappeared entries (FileNotFoundError) remain excluded."""
+    from conftest import (
+        MAX_SESSION_WRAPPERS,
+        SESSION_TEMPROOT_PREFIX,
+        _count_owned_wrappers,
+    )
+
+    wrappers = [
+        tmp_path / f"{SESSION_TEMPROOT_PREFIX}424244-{index}"
+        for index in range(MAX_SESSION_WRAPPERS - 1)
+    ]
+    for wrapper in wrappers:
+        wrapper.mkdir()
+    unobservable = tmp_path / f"{SESSION_TEMPROOT_PREFIX}424245-0"
+    unobservable.mkdir()
+
+    real_lstat = os.lstat
+
+    def selective_lstat(path, **kwargs):
+        if str(path).endswith("424245-0"):
+            raise PermissionError(13, "injected unobservable entry")
+        return real_lstat(path, **kwargs)
+
+    # The unobservable matching entry is counted CONSERVATIVELY: 3 real
+    # wrappers + 1 unobservable = budget-count 4 (an unresolved
+    # observation never infers spare capacity).
+    count = _count_owned_wrappers(
+        tmp_path,
+        stat_fn=selective_lstat,
+    )
+    assert count == MAX_SESSION_WRAPPERS, (
+        f"unobservable entry must count conservatively, got {count}"
+    )
+
+    # With the unobservable entry visible to the counter: counted
+    # conservatively (cannot infer it is irrelevant).
+    def injecting_lstat(path, **kwargs):
+        if str(path).endswith("424245-0"):
+            return real_lstat(path, **kwargs)
+        raise PermissionError(13, "injected unobservable entry")
+
+    count = _count_owned_wrappers(
+        tmp_path,
+        stat_fn=injecting_lstat,
+    )
+    assert count == MAX_SESSION_WRAPPERS, (
+        "unobservable matching entry must be counted conservatively"
     )
