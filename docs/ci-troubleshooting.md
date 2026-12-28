@@ -292,9 +292,13 @@ procedure:
      against the directory identity as above), the publication tmp
      `creation-receipt.json.tmp` regular file WHEN its (device, inode)
      equals the verified receipt's (it is a deliberate second hardlink
-     of the same inode left by successful publication — same-identity
-     only; a mismatching tmp is unknown content → retain), and pytest's
-     own test-artifact entries inside numbered directories.
+     of the same inode left by successful publication; a mismatching or
+     stale tmp is unknown content → retain), and pytest's own
+     test-artifact entries inside numbered directories.
+     The CANONICAL receipt is the durable custody evidence: the
+     publication companion is OPTIONAL recovery content, and a wrapper
+     holding a valid canonical receipt WITHOUT a companion is fully
+     recoverable under this procedure.
    * FAILED RESTORATION CONTENT: a wrapper whose restoration failed may
      contain incomplete or substituted receipt content retained as
      UNVERIFIED (the session never deletes its own partial restoration

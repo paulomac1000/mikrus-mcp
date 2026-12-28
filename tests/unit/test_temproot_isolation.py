@@ -1262,3 +1262,236 @@ def test_self_release_refuses_rename_and_replace_swap(
         os.environ.clear()
         os.environ.update(saved_env)
         shutil.rmtree(parent, ignore_errors=True)
+
+
+def _receipt_identity(wrapper: Path) -> dict[str, tuple[int, int]]:
+    """Creation identities of an established wrapper's custody artifacts
+    — the receipt and its publication tmp are hardlinks of one inode."""
+    st = os.lstat(wrapper / "creation-receipt.json")
+    ident = (st.st_dev, st.st_ino)
+    return {"creation-receipt.json": ident, "creation-receipt.json.tmp": ident}
+
+
+def test_release_companion_failure_preserves_canonical_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """F27 (supervisor): normal release removes the canonical receipt and
+    then fails while unlinking the publication companion — the retained
+    wrapper must still hold the canonical custody receipt (companion
+    content is removed BEFORE canonical evidence; canonical removal is
+    last, and a companion failure preserves it)."""
+    wrapper, saved, saved_env = _adopt_wrapper(tmp_path / "f27-root")
+    real_unlink = os.unlink
+    receipt_unlink_seen = 0
+    try:
+
+        def failing_companion_unlink(path, **kwargs):
+            nonlocal receipt_unlink_seen
+            if Path(str(path)).name == "creation-receipt.json":
+                receipt_unlink_seen += 1
+                return real_unlink(path, **kwargs)
+            if Path(str(path)).name == "creation-receipt.json.tmp":
+                # The companion unlink fails AFTER the canonical receipt
+                # was removed (the defective ordering).
+                raise OSError(1, "injected companion unlink failure")
+            return real_unlink(path, **kwargs)
+
+        monkeypatch.setattr(os, "unlink", failing_companion_unlink)
+        released = release_session_temproot()
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        assert released is False
+        # The canonical custody receipt SURVIVED.
+        assert (wrapper / "creation-receipt.json").is_file(), (
+            "F27: the canonical receipt was removed before the companion "
+            "and not restored when the companion unlink failed"
+        )
+        captured = capsys.readouterr().err
+        assert "PRESERVED" in captured or "preserved" in captured, (
+            f"the diagnostic must state the canonical receipt was preserved: {captured!r}"
+        )
+    finally:
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        _restore_wrapper_state(saved, saved_env, wrapper)
+
+
+def test_restored_pair_matches_surviving_companion_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F28 (supervisor): when the canonical receipt is removed while the
+    original tmp hardlink SURVIVES (companion removal failed/refused),
+    restoring the canonical receipt must leave a pair the runbook
+    accepts — the surviving companion's (dev, ino) must equal the
+    restored canonical receipt's, or the companion must be gone. An
+    independent-file pair is rejected as unknown content."""
+    import conftest
+
+    parent = tmp_path / "f28-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+        getattr(conftest, "_session_receipt_identity", None),
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    if hasattr(conftest, "_session_receipt_identity"):
+        conftest._session_receipt_identity = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper = None
+    real_rmdir = os.rmdir
+    real_unlink = os.unlink
+    try:
+        wrapper = install_session_temproot()
+        assert wrapper is not None
+        identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
+        surviving_tmp = (
+            os.lstat(wrapper / "creation-receipt.json.tmp").st_dev,
+            os.lstat(wrapper / "creation-receipt.json.tmp").st_ino,
+        )
+
+        def failing_rmdir(path, **kwargs):
+            raise OSError(131, "injected rmdir failure")
+
+        def refusing_tmp_unlink(path, **kwargs):
+            # Companion removal is REFUSED (the simplest-correction
+            # contract: companion removal may fail or be refused).
+            if Path(str(path)).name == "creation-receipt.json.tmp":
+                raise OSError(1, "injected companion removal refusal")
+            return real_unlink(path, **kwargs)
+
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        monkeypatch.setattr(os, "unlink", refusing_tmp_unlink)
+        released, outcome = _self_release_new_wrapper(
+            wrapper,
+            parent,
+            identity,
+            _receipt_identity(wrapper),
+        )
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        assert released is False
+        canonical_stat = os.lstat(wrapper / "creation-receipt.json")
+        if (wrapper / "creation-receipt.json.tmp").is_file():
+            tmp_stat = os.lstat(wrapper / "creation-receipt.json.tmp")
+            assert (tmp_stat.st_dev, tmp_stat.st_ino) == (
+                canonical_stat.st_dev,
+                canonical_stat.st_ino,
+            ) or (tmp_stat.st_dev, tmp_stat.st_ino) == surviving_tmp, (
+                "F28: the restored pair has incompatible inodes — the "
+                "runbook rejects it as unknown content"
+            )
+        # The wrapper must remain recoverable: a valid canonical receipt
+        # (matching its original bytes) with at most a matching or absent
+        # companion.
+        st = os.lstat(wrapper)
+        assert (st.st_dev, st.st_ino) == identity
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+            conftest._session_receipt_identity,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
+
+
+def test_restoration_creation_observation_failure_never_claims_no_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F26 narrow diagnostic (supervisor): when exclusive creation
+    SUCCEEDS but the descriptor observation (fstat) fails, the outcome
+    must never report "no receipt file was created" — the file WAS
+    created; it is retained with unknown identity and no deletion."""
+    import conftest
+
+    parent = tmp_path / "fstat-fail-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+        getattr(conftest, "_session_receipt_identity", None),
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    if hasattr(conftest, "_session_receipt_identity"):
+        conftest._session_receipt_identity = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper = None
+    real_rmdir = os.rmdir
+    real_fstat = os.fstat
+    try:
+        wrapper = install_session_temproot()
+        assert wrapper is not None
+        identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
+
+        def failing_rmdir(path, **kwargs):
+            raise OSError(131, "injected rmdir failure")
+
+        fstat_calls = 0
+
+        def failing_restore_fstat(fd):
+            nonlocal fstat_calls
+            fstat_calls += 1
+            if fstat_calls == 3:
+                # #1 = establishment wrapper-fd observation, #2 = the
+                # helper's pre-removal descriptor re-check, #3 = the
+                # restoration descriptor observation.
+                raise OSError(5, "injected observation failure")
+            return real_fstat(fd)
+
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        monkeypatch.setattr(os, "fstat", failing_restore_fstat)
+        released, outcome = _self_release_new_wrapper(
+            wrapper,
+            parent,
+            identity,
+            _receipt_identity(wrapper),
+        )
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "fstat", real_fstat)
+        assert released is False
+        assert "no receipt file was created" not in outcome, (
+            f"creation succeeded; the outcome must not claim otherwise: {outcome!r}"
+        )
+        assert "UNVERIFIED" in outcome or "unknown" in outcome, (
+            f"the created content must be reported as retained/unknown: {outcome!r}"
+        )
+        assert (wrapper / "creation-receipt.json").is_file(), (
+            "created content must be retained without deletion"
+        )
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "fstat", real_fstat)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+            conftest._session_receipt_identity,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)

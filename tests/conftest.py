@@ -290,7 +290,7 @@ def _self_release_new_wrapper(
         # F22: the restoration helper RETURNS the truthful outcome; every
         # return path propagates exactly that outcome (the stale initial
         # string is never reported after a restoration attempt).
-        def _restore_receipt(had_tmp: bool = False) -> str:
+        def _restore_receipt() -> str:
             if receipt_data is None:
                 return "custody receipt absent (never published)"
             restored_fd: int | None = None
@@ -311,37 +311,25 @@ def _self_release_new_wrapper(
                 # restored file before claiming "restored and verified"
                 # (a rename-and-replace during restoration must never be
                 # reported as verified custody evidence).
+                # F26 narrow diagnostic (supervisor): creation is
+                # registered BEFORE the descriptor observation — a
+                # failed fstat must never downgrade a successful
+                # exclusive creation into "no receipt file was created".
+                created_here = True
                 fd_stat = os.fstat(restored_fd)
                 owned_identity = (fd_stat.st_dev, fd_stat.st_ino)
-                created_here = True
                 _write_all(restored_fd, receipt_data)
                 verify = os.lstat(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
                 if not stat.S_ISREG(verify.st_mode):
                     raise OSError(2, "restored receipt is not a regular file")
-                if (verify.st_dev, verify.st_ino) != owned_identity:
+                if owned_identity is not None and (verify.st_dev, verify.st_ino) != owned_identity:
                     raise OSError(2, "restored receipt pathname was replaced during restoration")
-                if had_tmp:
-                    # F26 (Codex): the publication tmp is a HARDLINK of
-                    # the receipt — recreate it no-clobber so its
-                    # (device, inode) matches the canonical receipt as
-                    # the runbook requires; an existing entry is foreign
-                    # content and stays untouched.
-                    try:
-                        os.link(
-                            CREATION_RECEIPT_NAME,
-                            "creation-receipt.json.tmp",
-                            src_dir_fd=candidate_fd,
-                            dst_dir_fd=candidate_fd,
-                            follow_symlinks=False,
-                        )
-                        tmp_note = "; the publication tmp hardlink was restored"
-                    except FileExistsError:
-                        tmp_note = (
-                            "; a file already exists at the publication "
-                            "tmp pathname and was NOT created by this "
-                            "restoration (ownership unknown; left untouched)"
-                        )
-                    return f"custody receipt restored and verified{tmp_note}"
+                if owned_identity is None:
+                    raise OSError(2, "restored receipt identity could not be observed")
+                # F26 simplest contract (supervisor): the publication
+                # companion is OPTIONAL recovery content — only the
+                # canonical receipt is restored; a wrapper with a valid
+                # canonical receipt and no companion is recoverable.
                 return "custody receipt restored and verified"
             except OSError as restore_error:
                 if created_here:
@@ -386,70 +374,78 @@ def _self_release_new_wrapper(
                 if restored_fd is not None:
                     os.close(restored_fd)
 
-        def _restore_removed(removed: list[str]) -> str:
-            """Restore entries already unlinked by a failed removal loop:
-            the canonical receipt first (verified), then any removed
-            companion name as a no-clobber hardlink of the verified
-            receipt (F26/Codex). The outcome names every restoration
-            result truthfully."""
-            if not removed:
-                return "no wrapper content had been removed yet; nothing was restored or deleted"
-            canonical_removed = CREATION_RECEIPT_NAME in removed
-            canonical_outcome = (
-                _restore_receipt(had_tmp=any(n != CREATION_RECEIPT_NAME for n in removed))
-                if canonical_removed
-                else "canonical receipt was never removed; nothing to restore for it"
-            )
-            notes = [canonical_outcome]
-            if canonical_removed and canonical_outcome.startswith(
-                "custody receipt restored and verified"
-            ):
-                for name in removed:
-                    if name == CREATION_RECEIPT_NAME:
-                        continue
-                    try:
-                        os.link(
-                            CREATION_RECEIPT_NAME,
-                            name,
-                            src_dir_fd=candidate_fd,
-                            dst_dir_fd=candidate_fd,
-                            follow_symlinks=False,
-                        )
-                        notes.append(f"{name!r} restored as a hardlink of the receipt")
-                    except FileExistsError:
-                        notes.append(
-                            f"{name!r} already exists and was NOT created by "
-                            "this restoration (ownership unknown; left untouched)"
-                        )
-                    except OSError as link_error:
-                        notes.append(f"{name!r} hardlink restoration failed ({link_error!r})")
-            elif removed and not canonical_removed:
-                notes.append(
-                    f"removed non-canonical content ({sorted(removed)!r}) "
-                    "could not be restored and is retained as unverified"
+        def _custody_state() -> str:
+            """Truthful custody state after a PRE-REMOVAL failure: the
+            canonical receipt was never removed, so it is preserved (or
+            restored if somehow already absent)."""
+            try:
+                os.lstat(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
+            except FileNotFoundError:
+                return _restore_receipt()
+            except OSError as presence_error:
+                return (
+                    f"custody receipt presence unknown ({presence_error!r}); retained as unverified"
                 )
-            return "; ".join(notes)
+            return "custody receipt PRESERVED (removal had not removed it)"
 
-        removed: list[str] = []
-        try:
-            for name in content:
+        def _restore_removed(removed: list[str]) -> str:
+            """Restore removed custody content: the canonical receipt is
+            the durable evidence and is restored (identity-verified);
+            removed companion names are OPTIONAL and are NOT rebuilt —
+            a wrapper with a valid canonical receipt and no companion
+            remains fully recoverable (F26 simplest contract)."""
+            canonical_removed = CREATION_RECEIPT_NAME in removed
+            if canonical_removed:
+                return _restore_receipt()
+            if removed:
+                return (
+                    f"removed non-canonical content ({sorted(removed)!r}) "
+                    "could not be restored and is retained as unverified; "
+                    "the canonical receipt is PRESERVED"
+                )
+            return "no wrapper content had been removed yet; nothing was restored or deleted"
+
+        # F27 simplest contract: companion content is removed BEFORE the
+        # canonical receipt; canonical evidence is removed LAST and is
+        # PRESERVED whenever any earlier removal fails — no restoration
+        # is needed because nothing durable was lost.
+        companion_failure: OSError | None = None
+        for name in sorted(n for n in content if n != CREATION_RECEIPT_NAME):
+            try:
                 os.unlink(name, dir_fd=candidate_fd)
-                removed.append(name)
-        except OSError as removal_error:
-            # F26 (Codex): entries already removed in this loop must be
-            # restored before the wrapper is retained — otherwise the
-            # retained wrapper loses its canonical custody evidence even
-            # though the bytes were saved.
-            restoration_outcome = _restore_removed(removed)
+            except OSError as removal_error:
+                companion_failure = removal_error
+                break
+        if companion_failure is not None:
             return False, (
-                f"wrapper content removal failed ({removal_error!r}); "
-                f"{restoration_outcome}; the wrapper is retained"
+                f"wrapper companion removal failed "
+                f"({companion_failure!r}); the canonical custody "
+                "receipt is PRESERVED; the wrapper is retained with "
+                "its custody evidence intact"
             )
+        if CREATION_RECEIPT_NAME in content:
+            try:
+                os.unlink(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
+            except OSError as removal_error:
+                return False, (
+                    f"canonical receipt removal failed ({removal_error!r}); "
+                    "the canonical receipt is PRESERVED; the wrapper "
+                    "is retained"
+                )
 
         # Identity re-check on the descriptor right before removal.
-        fst = os.fstat(candidate_fd)
+        try:
+            fst = os.fstat(candidate_fd)
+        except OSError as fst_error:
+            # F27 class: companion content may already be removed —
+            # restore the canonical evidence and retain truthfully.
+            restoration_outcome = _restore_removed(list(content))
+            return False, (
+                f"wrapper descriptor observation failed ({fst_error!r}); "
+                f"{restoration_outcome}; the wrapper is retained"
+            )
         if (fst.st_dev, fst.st_ino) != identity:
-            restoration_outcome = _restore_receipt()
+            restoration_outcome = _custody_state()
             return False, restoration_outcome
         # Re-verify the PATHNAME binding through the canonical parent
         # descriptor: a rename-and-replace swap would otherwise leave the
@@ -459,10 +455,10 @@ def _self_release_new_wrapper(
         try:
             bound = os.lstat(candidate.name, dir_fd=parent_fd)
         except OSError:
-            restoration_outcome = _restore_receipt()
+            restoration_outcome = _custody_state()
             return False, restoration_outcome
         if (bound.st_dev, bound.st_ino) != identity:
-            restoration_outcome = _restore_receipt()
+            restoration_outcome = _custody_state()
             return False, restoration_outcome
         try:
             os.rmdir(candidate.name, dir_fd=parent_fd)
@@ -471,7 +467,11 @@ def _self_release_new_wrapper(
             # check — removal did NOT succeed, so the wrapper must be
             # reported as retained (never as released). Every removed
             # entry (receipt and tmp hardlink) is restored.
-            restoration_outcome = _restore_receipt(had_tmp="creation-receipt.json.tmp" in content)
+            # F27 simplest contract: every removed companion is gone by
+            # design (companion removal precedes canonical removal); the
+            # canonical receipt is the durable evidence and is restored
+            # WITHOUT rebuilding optional companions.
+            restoration_outcome = _restore_receipt()
             return False, restoration_outcome
         try:
             os.lstat(candidate.name, dir_fd=parent_fd)
@@ -882,47 +882,49 @@ def release_session_temproot() -> bool:
             (r for r in receipt_unlinks if r[0] == CREATION_RECEIPT_NAME),
             None,
         )
-        companions = [r for r in receipt_unlinks if r[0] != CREATION_RECEIPT_NAME]
+        if canonical is None:
+            return "custody receipt absent (never removed); nothing was restored or deleted"
+        name, wfd, _dev, _ino, data = canonical
         try:
-            if canonical is not None:
-                name, wfd, _dev, _ino, data = canonical
-                restored_fd = os.open(
-                    name,
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                    0o600,
-                    dir_fd=wfd,
-                )
-                try:
-                    _write_all(restored_fd, data)
-                    fd_stat = os.fstat(restored_fd)
-                    verified = os.lstat(name, dir_fd=wfd)
-                    if not stat.S_ISREG(verified.st_mode):
-                        raise OSError(2, "restored receipt is not a regular file")
-                    if (verified.st_dev, verified.st_ino) != (
-                        fd_stat.st_dev,
-                        fd_stat.st_ino,
-                    ):
-                        raise OSError(
-                            2,
-                            "restored receipt pathname was replaced during restoration",
-                        )
-                finally:
-                    os.close(restored_fd)
-            for name, wfd, _dev, _ino, _data in companions:
-                # No-clobber hardlink of the verified canonical receipt:
-                # a pre-existing entry is foreign content and stays.
-                os.link(
-                    CREATION_RECEIPT_NAME,
-                    name,
-                    src_dir_fd=wfd,
-                    dst_dir_fd=wfd,
-                    follow_symlinks=False,
-                )
+            restored_fd = os.open(
+                name,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=wfd,
+            )
+            try:
+                _write_all(restored_fd, data)
+                fd_stat = os.fstat(restored_fd)
+                verified = os.lstat(name, dir_fd=wfd)
+                if not stat.S_ISREG(verified.st_mode):
+                    raise OSError(2, "restored receipt is not a regular file")
+                if (verified.st_dev, verified.st_ino) != (
+                    fd_stat.st_dev,
+                    fd_stat.st_ino,
+                ):
+                    raise OSError(
+                        2,
+                        "restored receipt pathname was replaced during restoration",
+                    )
+            finally:
+                os.close(restored_fd)
         except OSError as restore_error:
             return f"custody receipt RESTORATION FAILED ({restore_error!r})"
+        # F26 simplest contract: removed companions are OPTIONAL and are
+        # NOT rebuilt — a wrapper with a valid canonical receipt and no
+        # companion remains fully recoverable.
         return "custody receipt restored and verified"
 
     if wrapper is None or identity is None or parent is None:
+        # F19-consistent observability: a missing ownership state at
+        # session finish is never silent — a retained outer wrapper
+        # would otherwise be undiscoverable.
+        print(
+            "mikrus-mcp session temproot release skipped: no owned "
+            "session state was registered in this process at session "
+            "finish (ownership state was consumed or never established)",
+            file=sys.stderr,
+        )
         return False
 
     open_fds: list[int] = []
@@ -1179,7 +1181,14 @@ def release_session_temproot() -> bool:
                     # before the wrapper rmdir (F20/CodeRabbit: if removal
                     # fails afterwards, the retained wrapper must keep its
                     # durable identity record).
-                    for name, wfd, dev, ino, _data in receipt_unlinks:
+                    # F27 simplest contract: companion content (the
+                    # publication tmp hardlink) is removed BEFORE the
+                    # canonical receipt; canonical evidence is removed
+                    # LAST and PRESERVED if any removal fails.
+                    ordered = [r for r in receipt_unlinks if r[0] != CREATION_RECEIPT_NAME] + [
+                        r for r in receipt_unlinks if r[0] == CREATION_RECEIPT_NAME
+                    ]
+                    for name, wfd, dev, ino, _data in ordered:
                         receipt_stat = os.lstat(name, dir_fd=wfd)
                         if not stat.S_ISREG(receipt_stat.st_mode):
                             mutation_error = f"creation receipt replaced: {name}"
@@ -1190,7 +1199,19 @@ def release_session_temproot() -> bool:
                         ):
                             mutation_error = f"creation receipt substituted: {name}"
                             break
-                        os.unlink(name, dir_fd=wfd)
+                        try:
+                            os.unlink(name, dir_fd=wfd)
+                        except OSError as unlink_error:
+                            mutation_error = (
+                                f"custody content removal failed at "
+                                f"{name!r} ({unlink_error!r}); the "
+                                "canonical receipt is PRESERVED"
+                                if name == CREATION_RECEIPT_NAME
+                                else f"companion removal failed at {name!r} "
+                                f"({unlink_error!r}); the canonical "
+                                "receipt is PRESERVED"
+                            )
+                            break
                     if mutation_error is None:
                         # Re-verify the PATHNAME binding through the
                         # canonical parent descriptor after the receipt

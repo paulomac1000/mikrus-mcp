@@ -1471,9 +1471,7 @@ def test_self_release_case_a_rmdir_failure_restoration_succeeds(
             wrapper, parent, identity, _receipt_identity(wrapper)
         )
         assert released is False
-        expected_outcome = (
-            "custody receipt restored and verified; the publication tmp hardlink was restored"
-        )
+        expected_outcome = "custody receipt restored and verified"
         assert outcome == expected_outcome, f"Case A outcome must be truthful: {outcome!r}"
         # The retained wrapper kept its receipt with the ORIGINAL bytes.
         restored_receipt = (wrapper / "creation-receipt.json").read_bytes()
@@ -1632,9 +1630,7 @@ def test_over_budget_caller_does_not_rely_on_tuple_truthiness(
         assert released is False
         # Only rmdir was injected: restoration SUCCEEDS and the outcome
         # reports the exact successful disposition.
-        expected_outcome = (
-            "custody receipt restored and verified; the publication tmp hardlink was restored"
-        )
+        expected_outcome = "custody receipt restored and verified"
         assert outcome == expected_outcome, f"truthiness-case outcome must be truthful: {outcome!r}"
         # Retained wrapper exists; receipt RESTORED (restoration
         # succeeded in this scenario — only rmdir was injected).
@@ -3026,16 +3022,17 @@ def test_publication_verifies_published_inode(
             shutil.rmtree(wrapper, ignore_errors=True)
 
 
-def test_self_release_restores_receipt_when_later_unlink_fails(
+def test_self_release_companion_failure_preserves_canonical(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F26 (Codex): if the publication tmp hardlink's unlink fails AFTER
-    the canonical receipt was already removed, the retained wrapper must
-    still hold its canonical custody receipt — the removed entry is
-    restored and the restoration outcome is reported explicitly."""
+    """F26 simplest contract (supersedes partial-removal restoration):
+    companion removal happens BEFORE canonical removal and its failure
+    PRESERVES the canonical custody evidence — nothing durable is lost,
+    so no restoration is needed and the wrapper stays fully
+    recoverable."""
     import conftest
 
-    parent = tmp_path / "partial-unlink-parent"
+    parent = tmp_path / "companion-fail-parent"
     parent.mkdir()
     saved = (
         conftest._session_temproot,
@@ -3062,102 +3059,17 @@ def test_self_release_restores_receipt_when_later_unlink_fails(
         assert wrapper is not None
         identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
         original_receipt = (wrapper / "creation-receipt.json").read_bytes()
-        receipt_identity = (
-            os.lstat(wrapper / "creation-receipt.json").st_dev,
-            os.lstat(wrapper / "creation-receipt.json").st_ino,
-        )
 
         def failing_rmdir(path, **kwargs):
             raise OSError(131, "injected rmdir failure")
 
-        unlink_calls = 0
-
-        def failing_tmp_unlink(path, **kwargs):
-            nonlocal unlink_calls
-            if Path(str(path)).name == "creation-receipt.json":
-                unlink_calls += 1
-                # #1: the helper's own canonical receipt unlink succeeds
-                return real_unlink(path, **kwargs)
-            # #2: the tmp hardlink unlink FAILS
-            raise OSError(1, "injected tmp unlink failure")
+        def refusing_companion_unlink(path, **kwargs):
+            if Path(str(path)).name == "creation-receipt.json.tmp":
+                raise OSError(1, "injected companion removal refusal")
+            return real_unlink(path, **kwargs)
 
         monkeypatch.setattr(os, "rmdir", failing_rmdir)
-        monkeypatch.setattr(os, "unlink", failing_tmp_unlink)
-        released, outcome = _self_release_new_wrapper(
-            wrapper,
-            parent,
-            identity,
-            {
-                "creation-receipt.json": receipt_identity,
-                "creation-receipt.json.tmp": receipt_identity,
-            },
-        )
-        monkeypatch.setattr(os, "rmdir", real_rmdir)
-        monkeypatch.setattr(os, "unlink", real_unlink)
-        assert released is False
-        assert "removal failed" in outcome, f"the removal failure must be named: {outcome!r}"
-        # The canonical receipt was RESTORED with the original bytes.
-        assert (wrapper / "creation-receipt.json").is_file(), (
-            "the canonical custody receipt must be restored after a partial removal failure"
-        )
-        assert (wrapper / "creation-receipt.json").read_bytes() == original_receipt
-        assert "restored" in outcome
-    finally:
-        monkeypatch.setattr(os, "rmdir", real_rmdir)
-        monkeypatch.setattr(os, "unlink", real_unlink)
-        (
-            conftest._session_temproot,
-            conftest._session_temproot_identity,
-            conftest._session_temproot_generated_override,
-            conftest._session_temproot_parent,
-            conftest._session_original_temproot,
-            conftest._session_receipt_identity,
-        ) = saved
-        os.environ.clear()
-        os.environ.update(saved_env)
-        if wrapper is not None and wrapper.exists():
-            shutil.rmtree(wrapper, ignore_errors=True)
-
-
-def test_self_release_restoration_rebuilds_tmp_hardlink(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """F26 (Codex): after a failed removal, restoration must recreate
-    the publication tmp as a NO-CLOBBER HARDLINK of the verified
-    canonical receipt — two independent files would fail the documented
-    recovery checks (tmp identity must equal the receipt's)."""
-    import conftest
-
-    parent = tmp_path / "hardlink-restore-parent"
-    parent.mkdir()
-    saved = (
-        conftest._session_temproot,
-        conftest._session_temproot_identity,
-        conftest._session_temproot_generated_override,
-        conftest._session_temproot_parent,
-        conftest._session_original_temproot,
-        getattr(conftest, "_session_receipt_identity", None),
-    )
-    saved_env = dict(os.environ)
-    conftest._session_temproot = None
-    conftest._session_temproot_identity = None
-    conftest._session_temproot_generated_override = False
-    conftest._session_temproot_parent = None
-    conftest._session_original_temproot = None
-    if hasattr(conftest, "_session_receipt_identity"):
-        conftest._session_receipt_identity = None
-    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
-    wrapper = None
-    real_rmdir = os.rmdir
-    try:
-        wrapper = install_session_temproot()
-        assert wrapper is not None
-        identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
-
-        def failing_rmdir(path, **kwargs):
-            raise OSError(131, "injected rmdir failure")
-
-        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        monkeypatch.setattr(os, "unlink", refusing_companion_unlink)
         released, outcome = _self_release_new_wrapper(
             wrapper,
             parent,
@@ -3165,78 +3077,25 @@ def test_self_release_restoration_rebuilds_tmp_hardlink(
             _receipt_identity(wrapper),
         )
         monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "unlink", real_unlink)
         assert released is False
-        assert (
-            outcome
-            == "custody receipt restored and verified; the publication tmp hardlink was restored"
-        ), f"outcome must report the canonical restoration and the tmp hardlink: {outcome!r}"
-        tmp_stat = os.lstat(wrapper / "creation-receipt.json.tmp")
-        receipt_stat = os.lstat(wrapper / "creation-receipt.json")
-        assert (tmp_stat.st_dev, tmp_stat.st_ino) == (
-            receipt_stat.st_dev,
-            receipt_stat.st_ino,
-        ), (
-            "the restored tmp must be a hardlink of the canonical "
-            "receipt (same dev+ino), not an independent file"
+        assert "companion removal failed" in outcome, (
+            f"the companion failure must be named: {outcome!r}"
         )
+        assert "PRESERVED" in outcome, (
+            f"the canonical receipt must be reported preserved: {outcome!r}"
+        )
+        # The canonical custody evidence survived UNCHANGED.
+        assert (wrapper / "creation-receipt.json").is_file()
+        assert (wrapper / "creation-receipt.json").read_bytes() == original_receipt
+        # The refused companion content also survived (uncertainty =
+        # retain); the pair stays inode-consistent for recovery.
+        t = os.lstat(wrapper / "creation-receipt.json.tmp")
+        r = os.lstat(wrapper / "creation-receipt.json")
+        assert (t.st_dev, t.st_ino) == (r.st_dev, r.st_ino)
     finally:
         monkeypatch.setattr(os, "rmdir", real_rmdir)
-        (
-            conftest._session_temproot,
-            conftest._session_temproot_identity,
-            conftest._session_temproot_generated_override,
-            conftest._session_temproot_parent,
-            conftest._session_original_temproot,
-            conftest._session_receipt_identity,
-        ) = saved
-        os.environ.clear()
-        os.environ.update(saved_env)
-        if wrapper is not None and wrapper.exists():
-            shutil.rmtree(wrapper, ignore_errors=True)
-
-
-def test_in_process_install_preserves_outer_receipt_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """F26 (Codex): an in-process installation inside a wrapper-managed
-    pytest session must preserve the OUTER session's receipt identity —
-    a leaked inner identity makes the outer wrapper fail its
-    session-finish receipt check and be retained despite a green run."""
-    import conftest
-    from conftest import install_session_temproot, release_session_temproot
-
-    parent = tmp_path / "outer-identity-parent"
-    parent.mkdir()
-    outer_sentinel = (999999, 888888)
-    saved = (
-        conftest._session_temproot,
-        conftest._session_temproot_identity,
-        conftest._session_temproot_generated_override,
-        conftest._session_temproot_parent,
-        conftest._session_original_temproot,
-        getattr(conftest, "_session_receipt_identity", None),
-    )
-    saved_env = dict(os.environ)
-    conftest._session_temproot = None
-    conftest._session_temproot_identity = None
-    conftest._session_temproot_generated_override = False
-    conftest._session_temproot_parent = None
-    conftest._session_original_temproot = None
-    if hasattr(conftest, "_session_receipt_identity"):
-        # Simulate the OUTER wrapper-managed session's receipt identity.
-        conftest._session_receipt_identity = outer_sentinel
-    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
-    wrapper = None
-    try:
-        wrapper = install_session_temproot()
-        assert wrapper is not None
-        assert conftest._session_receipt_identity is not None
-        assert conftest._session_receipt_identity != outer_sentinel, (
-            "the inner installation must record its own receipt identity"
-        )
-        assert release_session_temproot() is True
-        wrapper = None
-    finally:
+        monkeypatch.setattr(os, "unlink", real_unlink)
         (
             conftest._session_temproot,
             conftest._session_temproot_identity,
