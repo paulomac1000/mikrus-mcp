@@ -609,8 +609,14 @@ def install_session_temproot() -> Path | None:
                 dst_dir_fd=wrapper_fd,
                 follow_symlinks=False,
             )
-            created[CREATION_RECEIPT_NAME] = created.pop("creation-receipt.json.tmp")
-            os.unlink("creation-receipt.json.tmp", dir_fd=wrapper_fd)
+            # F26 publication-cleanup variant (Codex): the tmp is NOT
+            # unlinked here. Any pathname unlink after the link has a
+            # check-to-mutation window in which a same-UID actor's
+            # replacement would be consumed on the SUCCESS path. The tmp
+            # remains a second hardlink of THIS session's receipt inode
+            # (same dev+ino, recorded below); both release paths
+            # recognize it by that identity and unlink it there.
+            created[CREATION_RECEIPT_NAME] = created["creation-receipt.json.tmp"]
         except OSError as establishment_error:
             released, restoration_outcome = _self_release_new_wrapper(
                 candidate, parent, identity, created
@@ -807,6 +813,11 @@ def release_session_temproot() -> bool:
     open_fds: list[int] = []
     # Own creation-custody receipt: (name, wrapper_fd, dev, ino, data).
     receipt_unlinks: list[tuple[str, int, int, int, bytes]] = []
+    # Publication tmp hardlinks seen during the scan: resolved against
+    # the receipt's recorded identity after the scan (same dev+ino =
+    # this session's own publication artifact; anything else stays
+    # unrecognized and retains the wrapper).
+    tmp_candidates: list[tuple[str, int, int, int]] = []
     # Wrapper-level symlinks: (name, container_fd, link_dev, link_ino).
     top_symlinks: list[tuple[str, int, int, int]] = []
     # Intermediate-level symlinks additionally carry their intermediate's
@@ -872,6 +883,14 @@ def release_session_temproot() -> bool:
                                 )
                             )
                             continue  # own creation custody evidence
+                        if entry.name == "creation-receipt.json.tmp" and entry.is_file(
+                            follow_symlinks=False
+                        ):
+                            tmp_stat = entry.stat(follow_symlinks=False)
+                            tmp_candidates.append(
+                                (entry.name, wrapper_fd, tmp_stat.st_dev, tmp_stat.st_ino)
+                            )
+                            continue  # resolved against the receipt below
                         if entry.name == "pytest-current" and entry.is_symlink():
                             top_stat = os.lstat(entry.name, dir_fd=wrapper_fd)
                             top_symlinks.append(
@@ -935,6 +954,21 @@ def release_session_temproot() -> bool:
                                 )
                         if mutation_error:
                             break
+            # Resolve publication tmp hardlinks: a tmp entry whose
+            # (dev, ino) equals the receipt's recorded identity is this
+            # session's own publication artifact (same inode hardlinked
+            # at publication); it joins the receipt unlinks. Any other
+            # tmp content stays unrecognized and retains the wrapper.
+            if mutation_error is None:
+                for name, wfd, dev, ino in tmp_candidates:
+                    matching = [r for r in receipt_unlinks if (r[2], r[3]) == (dev, ino)]
+                    if not matching:
+                        mutation_error = (
+                            "unrecognized entry: publication tmp without "
+                            f"a matching receipt inode: {name}"
+                        )
+                        break
+                    receipt_unlinks.append((name, wfd, dev, ino, matching[0][4]))
             # ---- Phase 2: mutations, each re-verified immediately before ----
             if mutation_error is None and parent_fd is not None:
                 # Wrapper binding at mutation time, anchored via the

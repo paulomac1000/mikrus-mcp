@@ -1216,15 +1216,17 @@ def test_self_release_refuses_rename_and_replace_swap(
 
         monkeypatch.setattr(os, "scandir", swapping_scandir)
         original_receipt = (wrapper / "creation-receipt.json").read_bytes()
+        receipt_ident = (
+            (wrapper / "creation-receipt.json").stat().st_dev,
+            (wrapper / "creation-receipt.json").stat().st_ino,
+        )
         released, outcome = _self_release_new_wrapper(
             wrapper,
             parent,
             identity,
             {
-                "creation-receipt.json": (
-                    (wrapper / "creation-receipt.json").stat().st_dev,
-                    (wrapper / "creation-receipt.json").stat().st_ino,
-                )
+                "creation-receipt.json": receipt_ident,
+                "creation-receipt.json.tmp": receipt_ident,
             },
         )
         assert released is False

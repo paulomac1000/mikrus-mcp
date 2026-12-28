@@ -1416,9 +1416,11 @@ def test_budget_count_unobservable_entry_counts_conservatively(tmp_path: Path) -
 
 
 def _receipt_identity(wrapper: Path) -> dict[str, tuple[int, int]]:
-    """Creation identity of an established wrapper's custody receipt."""
+    """Creation identities of an established wrapper's custody artifacts
+    — the receipt and its publication tmp are hardlinks of one inode."""
     st = os.lstat(wrapper / "creation-receipt.json")
-    return {"creation-receipt.json": (st.st_dev, st.st_ino)}
+    ident = (st.st_dev, st.st_ino)
+    return {"creation-receipt.json": ident, "creation-receipt.json.tmp": ident}
 
 
 def test_self_release_case_a_rmdir_failure_restoration_succeeds(
@@ -2773,6 +2775,106 @@ def test_admission_rollback_verifies_created_identity(
         assert (wrapper / "creation-receipt.json.tmp").read_bytes() == foreign_bytes
     finally:
         monkeypatch.setattr(os, "write", real_write)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
+
+
+def test_publication_cleanup_verifies_tmp_creation_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F26 publication-cleanup variant (Codex 5077484588 follow-up 4):
+    a same-UID actor replaces creation-receipt.json.tmp after the
+    hardlink succeeds but before the publication's tmp unlink. The
+    cleanup unlink must verify the entry still holds the creation-time
+    identity — a substituted tmp must survive inside the retained
+    wrapper, and no clean admission may consume it."""
+    import conftest
+    from conftest import install_session_temproot
+
+    parent = tmp_path / "tmp-cleanup-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper: Path | None = None
+    real_unlink = os.unlink
+    foreign_bytes = b'{"substituted-before-publication-cleanup": true}\n'
+    try:
+
+        def swapping_unlink(path, **kwargs):
+            if Path(str(path)).name == "creation-receipt.json.tmp" and "dir_fd" in kwargs:
+                # The publication's tmp cleanup: replace in place first
+                # (foreign actor unlinks ours, creates its own), then
+                # the delegated unlink would consume the substitute.
+                wrapper_dir_fd = kwargs["dir_fd"]
+                real_unlink("creation-receipt.json.tmp", dir_fd=wrapper_dir_fd)
+                sfd = os.open(
+                    "creation-receipt.json.tmp",
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                    dir_fd=wrapper_dir_fd,
+                )
+                try:
+                    os.write(sfd, foreign_bytes)
+                finally:
+                    os.close(sfd)
+            return real_unlink(path, **kwargs)
+
+        monkeypatch.setattr(os, "unlink", swapping_unlink)
+        raised: Exception | None = None
+        try:
+            wrapper = install_session_temproot()
+        except Exception as exc:  # noqa: BLE001 - classified refusals are asserted below
+            raised = exc
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        message = ""
+        if raised is not None:
+            from conftest import WrapperBudgetExhausted
+
+            assert isinstance(raised, WrapperBudgetExhausted)
+            message = str(raised)
+            retained = getattr(raised, "retained_path", None)
+            if retained is not None:
+                wrapper = Path(retained)
+        else:
+            wrapper = conftest._session_temproot
+        assert wrapper is not None and wrapper.is_dir(), (
+            f"the wrapper was deleted instead of retained: {message!r}"
+        )
+        assert "rolled back (nothing retained)" not in message
+        # The publication cleanup consumed NOTHING at the tmp pathname:
+        # after a successful admission the tmp still exists as a
+        # hardlink of THIS session's receipt inode (same dev+ino), so
+        # no pathname unlink — and therefore no substituted-entry
+        # consumption — happened on the success path.
+        tmp_stat = os.lstat(wrapper / "creation-receipt.json.tmp")
+        receipt_stat = os.lstat(wrapper / "creation-receipt.json")
+        assert (tmp_stat.st_dev, tmp_stat.st_ino) == (receipt_stat.st_dev, receipt_stat.st_ino), (
+            "the publication cleanup deleted or altered the tmp: its hardlink "
+            "identity no longer matches the receipt"
+        )
+    finally:
+        monkeypatch.setattr(os, "unlink", real_unlink)
         (
             conftest._session_temproot,
             conftest._session_temproot_identity,
