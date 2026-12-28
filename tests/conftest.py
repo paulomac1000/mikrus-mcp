@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -58,6 +59,12 @@ def _creation_clock() -> int:
 # exactly identified wrappers, never the shared root.
 SESSION_TEMPROOT_PREFIX = "mikrus-mcp-pytest-"
 
+# F18: resource-local creation-custody receipt, written inside every owned
+# wrapper at creation (before the admitted test body). The release scan
+# recognizes exactly this regular file at the wrapper's top level; owner
+# recovery reads it to bind the wrapper to its exact (dev, ino) identity.
+CREATION_RECEIPT_NAME = "creation-receipt.json"
+
 # pytest-owned structures inside our wrapper: the per-user intermediate
 # ``pytest-of-<user>`` directory and numbered ``pytest-<digits>`` residue.
 _PYTEST_OF_RE = re.compile(r"pytest-of-.+")
@@ -68,6 +75,128 @@ _session_temproot_identity: tuple[int, int] | None = None
 _session_temproot_generated_override = False
 _session_temproot_parent: Path | None = None
 _session_original_temproot: str | None = None
+
+
+class WrapperBudgetExhausted(Exception):
+    """Raised when the retention budget is exhausted at admission.
+
+    ``retained_path``/``retained_dev``/``retained_ino`` identify the
+    session's own just-created wrapper when it could NOT be safely
+    self-released — the resource is retained and its identity is part of
+    the refusal message, so the disposition is never silent.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        retained_path: str | None = None,
+        retained_dev: int | None = None,
+        retained_ino: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retained_path = retained_path
+        self.retained_dev = retained_dev
+        self.retained_ino = retained_ino
+
+
+_OWNED_NAME_RE = re.compile(rf"{re.escape(SESSION_TEMPROOT_PREFIX)}\d+-\d+")
+
+
+def _detach_session_state(wrapper: Path | None) -> None:
+    """Detach this session's ownership state (globals + guarded env
+    restore). Used by the retain path and by admission refusals that
+    released (or retained) the session's own wrapper — the session no
+    longer owns it, so late hooks must not touch that pathname again."""
+    global _session_temproot, _session_temproot_identity
+    global _session_temproot_generated_override, _session_temproot_parent
+    global _session_original_temproot
+    if (
+        _session_temproot_generated_override
+        and wrapper is not None
+        and os.environ.get("PYTEST_DEBUG_TEMPROOT") == str(wrapper)
+    ):
+        if _session_original_temproot is not None:
+            os.environ["PYTEST_DEBUG_TEMPROOT"] = _session_original_temproot
+        else:
+            os.environ.pop("PYTEST_DEBUG_TEMPROOT", None)
+    _session_temproot = None
+    _session_temproot_identity = None
+    _session_temproot_parent = None
+    _session_original_temproot = None
+    _session_temproot_generated_override = False
+
+
+def _count_owned_wrappers(
+    root: Path,
+    *,
+    listdir_fn: Callable[[str], list[str]] = os.listdir,
+    stat_fn: Callable[[Path], os.stat_result] = os.stat,
+    euid_fn: Callable[[], int] = os.geteuid,
+) -> int:
+    """Count owned-format wrapper directories under ``root`` that belong
+    to the current UID (AF-1: the budget governs the ownership boundary
+    this conftest can actually reclaim — foreign-UID or malformed-name
+    entries neither consume the allowance nor are ever adopted or
+    deleted). Symlinks never count."""
+    names = listdir_fn(str(root))
+    euid = euid_fn()
+    count = 0
+    for name in names:
+        if not _OWNED_NAME_RE.fullmatch(name):
+            continue
+        candidate = root / name
+        try:
+            observed = stat_fn(candidate)
+        except OSError:
+            continue  # unobservable entry: not adopted, not counted
+        if not stat.S_ISDIR(observed.st_mode) or stat.S_ISLNK(observed.st_mode):
+            continue
+        if observed.st_uid != euid:
+            continue  # foreign owner: outside this budget's boundary
+        count += 1
+    return count
+
+
+def _self_release_new_wrapper(candidate: Path, parent: Path, identity: tuple[int, int]) -> bool:
+    """F20: remove the JUST-CREATED empty wrapper after a failed
+    admission decision. Identity-bound and descriptor-anchored: the
+    recorded (dev, ino) is re-verified through the canonical parent
+    descriptor, the creation receipt is unlinked first, then the empty
+    directory is rmdir'd. Returns True only when the positive absence
+    readback confirms removal; any unexpected condition RETAINS the
+    wrapper (the caller reports the unresolved disposition)."""
+    parent_fd: int | None = None
+    receipt_fd: int | None = None
+    try:
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        observed = os.lstat(candidate.name, dir_fd=parent_fd)
+        if (observed.st_dev, observed.st_ino) != identity:
+            return False
+        with os.scandir(candidate) as entries:
+            content = {entry.name for entry in entries}
+        unexpected = content - {CREATION_RECEIPT_NAME}
+        if unexpected:
+            return False  # not the just-created empty state: retain
+        receipt_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        receipt_stat = os.lstat(CREATION_RECEIPT_NAME, dir_fd=receipt_fd)
+        if not stat.S_ISREG(receipt_stat.st_mode):
+            return False
+        os.unlink(CREATION_RECEIPT_NAME, dir_fd=receipt_fd)
+        os.rmdir(candidate.name, dir_fd=parent_fd)
+        try:
+            os.lstat(candidate.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return True  # positive absence readback
+        return False
+    except OSError:
+        return False
+    finally:
+        for fd in (receipt_fd, parent_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def install_session_temproot() -> Path | None:
@@ -96,6 +225,31 @@ def install_session_temproot() -> Path | None:
     parent = parent.resolve()
     if not parent.is_dir():
         raise OSError(f"temporary parent {parent} is not a directory")
+    # Pre-check (read-only): refuse BEFORE creating anything when the
+    # budget is already exhausted — no admission residue is produced for
+    # an attempt that cannot be admitted. The post-create check below
+    # remains the race-authoritative decision.
+    try:
+        pre_count = _count_owned_wrappers(parent)
+    except OSError as error:
+        raise WrapperBudgetExhausted(
+            "ENVIRONMENT-ADMISSION: cannot enumerate session wrappers "
+            f"under {parent} ({error}); refusing to start fail-closed "
+            "(no wrapper created). This is an environment precondition "
+            "failure, not a product test failure."
+        ) from error
+    if pre_count > MAX_SESSION_WRAPPERS:
+        raise WrapperBudgetExhausted(
+            f"ENVIRONMENT-ADMISSION: {pre_count} "
+            f"{SESSION_TEMPROOT_PREFIX}* session wrappers under {parent} "
+            f"exceed the retention budget ({MAX_SESSION_WRAPPERS}); no "
+            "wrapper was created. The budget bounds retained evidence "
+            "from failing/interrupted sessions plus active sessions. "
+            "Release wrappers you own per docs/ci-troubleshooting.md "
+            "section 5 (exact-identity verification). This is an "
+            "environment precondition failure, not a product test "
+            "failure."
+        )
     base = parent
     # Millisecond creation token, RE-MEASURED on every collision retry:
     # the token always tracks the actual creation instant and collisions
@@ -117,11 +271,89 @@ def install_session_temproot() -> Path | None:
         if not stat.S_ISDIR(observed.st_mode):
             raise OSError(f"substituted after creation: {candidate} is not a directory")
         identity = (observed.st_dev, observed.st_ino)
+        # F18 durable creation custody: a resource-local receipt binds the
+        # exact pathname and filesystem identity to this creation, is
+        # written BEFORE the admitted test body can execute, and survives
+        # ordinary failure and SIGKILL — so post-mortem recovery per the
+        # runbook can verify custody instead of guessing. The release scan
+        # recognizes exactly this regular file and removes it with the
+        # wrapper; a substituted or invalid receipt never grants deletion
+        # authority (uncertainty = retain).
+        receipt = {
+            "name": candidate.name,
+            "pid": os.getpid(),
+            "token_ms": stamp,
+            "dev": observed.st_dev,
+            "ino": observed.st_ino,
+        }
+        receipt_tmp = candidate / "creation-receipt.json.tmp"
+        receipt_path = candidate / CREATION_RECEIPT_NAME
+        with open(receipt_tmp, "w") as receipt_file:
+            json.dump(receipt, receipt_file)
+        os.replace(receipt_tmp, receipt_path)
         _session_temproot = candidate
         _session_temproot_identity = identity
         _session_temproot_parent = parent
         _session_temproot_generated_override = True
         os.environ["PYTEST_DEBUG_TEMPROOT"] = str(candidate)
+        # Create-then-check (race-authoritative): the exclusive mkdir
+        # committed this session's wrapper, so the count now includes it.
+        # Racing sessions cannot both commit past the budget — the one
+        # that observes the over-budget state releases its OWN just-
+        # created wrapper and refuses. If that self-release cannot
+        # complete safely, the wrapper is RETAINED and its identity is
+        # reported with the refusal (F20: exit stays classified, the
+        # disposition is never silent, and retained evidence is never
+        # auto-pruned).
+        try:
+            post_count = _count_owned_wrappers(parent)
+        except OSError as error:
+            _detach_session_state(candidate)
+            if _self_release_new_wrapper(candidate, parent, identity):
+                raise WrapperBudgetExhausted(
+                    "ENVIRONMENT-ADMISSION: cannot enumerate session "
+                    f"wrappers under {parent} ({error}); refusing to "
+                    "start fail-closed (this session's wrapper was "
+                    "released). This is an environment precondition "
+                    "failure, not a product test failure."
+                ) from error
+            raise WrapperBudgetExhausted(
+                "ENVIRONMENT-ADMISSION: cannot enumerate session "
+                f"wrappers under {parent} ({error}); refusing to start "
+                "fail-closed.",
+                retained_path=str(candidate),
+                retained_dev=identity[0],
+                retained_ino=identity[1],
+            ) from error
+        if post_count > MAX_SESSION_WRAPPERS:
+            message = (
+                f"ENVIRONMENT-ADMISSION: {post_count} "
+                f"{SESSION_TEMPROOT_PREFIX}* session wrappers under "
+                f"{parent} exceed the retention budget "
+                f"({MAX_SESSION_WRAPPERS}); the budget bounds retained "
+                "evidence from failing/interrupted sessions plus active "
+                "sessions. "
+            )
+            _detach_session_state(candidate)
+            if _self_release_new_wrapper(candidate, parent, identity):
+                raise WrapperBudgetExhausted(
+                    message + "This session's just-created wrapper was released. "
+                    "Release wrappers you own per "
+                    "docs/ci-troubleshooting.md section 5 (exact-identity "
+                    "verification). This is an environment precondition "
+                    "failure, not a product test failure."
+                )
+            raise WrapperBudgetExhausted(
+                message + "UNRESOLVED DISPOSITION: this session could not safely "
+                "remove its own just-created wrapper; it is RETAINED at "
+                f"{candidate} (device {identity[0]}, inode {identity[1]}); "
+                "recover it per docs/ci-troubleshooting.md §5 after "
+                "verifying that exact identity. This is an environment "
+                "precondition failure, not a product test failure.",
+                retained_path=str(candidate),
+                retained_dev=identity[0],
+                retained_ino=identity[1],
+            )
         return candidate
     raise OSError(
         f"cannot establish owned session temporary root under {base} "
@@ -166,7 +398,9 @@ def release_session_temproot() -> bool:
         _session_temproot_generated_override = False
         print(
             f"mikrus-mcp session temproot retained (not removed): {reason}; "
-            "recovery per docs/ci-troubleshooting.md",
+            f"wrapper path: {wrapper}; device: {identity[0]}; inode: {identity[1]}; "
+            "recovery per docs/ci-troubleshooting.md §5 (verify this exact "
+            "identity before any reclamation)",
             file=sys.stderr,
         )
         return False
@@ -175,6 +409,8 @@ def release_session_temproot() -> bool:
         return False
 
     open_fds: list[int] = []
+    # Own creation-custody receipt: (name, wrapper_fd, dev, ino).
+    receipt_unlinks: list[tuple[str, int, int, int]] = []
     # Wrapper-level symlinks: (name, container_fd, link_dev, link_ino).
     top_symlinks: list[tuple[str, int, int, int]] = []
     # Intermediate-level symlinks additionally carry their intermediate's
@@ -206,6 +442,19 @@ def release_session_temproot() -> bool:
                 open_fds.append(parent_fd)
                 with os.scandir(wrapper_fd) as top:
                     for entry in top:
+                        if entry.name == CREATION_RECEIPT_NAME and entry.is_file(
+                            follow_symlinks=False
+                        ):
+                            receipt_stat = entry.stat(follow_symlinks=False)
+                            receipt_unlinks.append(
+                                (
+                                    entry.name,
+                                    wrapper_fd,
+                                    receipt_stat.st_dev,
+                                    receipt_stat.st_ino,
+                                )
+                            )
+                            continue  # own creation custody evidence
                         if entry.name == "pytest-current" and entry.is_symlink():
                             top_stat = os.lstat(entry.name, dir_fd=wrapper_fd)
                             top_symlinks.append(
@@ -320,6 +569,16 @@ def release_session_temproot() -> bool:
                         mutation_error = f"symlink substituted before removal: {name}"
                         break
                     os.unlink(name, dir_fd=container_fd)
+            if mutation_error is None:
+                for name, wfd, dev, ino in receipt_unlinks:
+                    receipt_stat = os.lstat(name, dir_fd=wfd)
+                    if not stat.S_ISREG(receipt_stat.st_mode):
+                        mutation_error = f"creation receipt replaced: {name}"
+                        break
+                    if (receipt_stat.st_dev, receipt_stat.st_ino) != (dev, ino):
+                        mutation_error = f"creation receipt substituted: {name}"
+                        break
+                    os.unlink(name, dir_fd=wfd)
             if mutation_error is None:
                 for name, wfd, dev, ino in empty_intermediates:
                     current_stat = os.lstat(name, dir_fd=wfd)
@@ -486,12 +745,25 @@ def wrapper_budget_failure(
             "This is an environment precondition failure, not a product "
             "test failure."
         )
+    # AF-1 ownership boundary: only owned-format wrappers (full
+    # <prefix><pid>-<epoch-ms> name) belonging to the current UID count —
+    # foreign-UID or malformed entries neither consume the allowance nor
+    # are adopted or deleted.
     accumulated = 0
+    euid = os.geteuid()
     for name in names:
-        if not name.startswith(SESSION_TEMPROOT_PREFIX):
+        if not _OWNED_NAME_RE.fullmatch(name):
             continue
         candidate = root / name
-        if candidate.is_dir() and not candidate.is_symlink():
+        try:
+            observed = candidate.stat()
+        except OSError:
+            continue
+        if (
+            stat.S_ISDIR(observed.st_mode)
+            and not stat.S_ISLNK(observed.st_mode)
+            and observed.st_uid == euid
+        ):
             accumulated += 1
     if accumulated > budget:
         return (
@@ -563,6 +835,22 @@ def pytest_configure(config: pytest.Config) -> None:
     wrapper = None
     try:
         wrapper = install_session_temproot()
+    except WrapperBudgetExhausted as exhausted:
+        # F20: the classified ENVIRONMENT-ADMISSION exit 4 is preserved
+        # even when the over-budget self-release failed — a retained
+        # wrapper's identity is reported, never silently dropped, and an
+        # assertion here can never replace exit 4 with INTERNALERROR.
+        detail = str(exhausted)
+        if exhausted.retained_path is not None:
+            detail += (
+                " UNRESOLVED DISPOSITION: this session could not safely "
+                "remove its own just-created wrapper; it is RETAINED at "
+                f"{exhausted.retained_path} (device "
+                f"{exhausted.retained_dev}, inode {exhausted.retained_ino}); "
+                "recover it per docs/ci-troubleshooting.md §5 after "
+                "verifying that exact identity."
+            )
+        pytest.exit(detail, returncode=4)
     except OSError as error:
         pytest.exit(
             "ENVIRONMENT-ADMISSION: cannot establish the owned session "
@@ -576,18 +864,16 @@ def pytest_configure(config: pytest.Config) -> None:
         # already owns a wrapper (_session_temproot was set) — i.e. a
         # nested install attempt. Nothing further to establish here.
         return
-    # Create-then-check budget enforcement: this session's wrapper now
-    # exists (exclusive mkdir), so counting ALL owned wrappers under the
-    # canonical parent includes it. Racing sessions cannot both commit
-    # past the budget — one of them observes the other's wrapper and
-    # releases its own. Over-refusal under simultaneous admission is the
-    # safe direction; automatic pruning of retained evidence is never
-    # performed.
-    budget_refusal = wrapper_budget_failure(wrapper.parent, listdir_fn=os.listdir)
-    if budget_refusal is not None:
-        released = release_session_temproot()
-        assert released, "over-budget self-release of the just-created empty wrapper must succeed"
-        pytest.exit(budget_refusal, returncode=4)
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    # F19 lifecycle closure: informational invocations (--help, --markers)
+    # run pytest_configure without ever starting a session, so
+    # pytest_sessionfinish never fires and the owned wrapper would leak.
+    # Idempotent: release returns False when nothing is owned, its
+    # identity checks make double cleanup unable to touch foreign
+    # resources, and the guarded restore protects environment state.
+    release_session_temproot()
 
 
 @pytest.hookimpl(trylast=True)

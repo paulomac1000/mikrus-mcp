@@ -868,3 +868,334 @@ def test_lifecycle_existing_explicit_basetemp_refuses_fail_closed(
     assert "already exists" in done.stdout
     assert "ADMITTED" not in done.stdout
     assert marker.read_text() == "must survive"
+
+
+# --- F19: informational invocations never consume the budget ----------------
+
+
+def test_informational_invocations_do_not_leak_wrappers(tmp_path: Path) -> None:
+    """F19: `pytest --help` and `pytest --markers` run pytest_configure
+    (creating a wrapper) but never start a session; pytest_unconfigure
+    must release it, so repeated informational invocations consume zero
+    budget and leave zero committed wrappers."""
+    root = tmp_path / "info-root"
+    root.mkdir()
+    env = dict(os.environ)
+    env["PYTEST_DEBUG_TEMPROOT"] = str(root)
+    for _ in range(2):
+        for flag in ("--help", "--markers"):
+            done = subprocess.run(  # noqa: S603
+                [sys.executable, "-m", "pytest", flag, "-p", "no:cacheprovider"],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert done.returncode == 0, done.stdout[-300:] + done.stderr[-300:]
+    committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
+    assert committed == [], f"informational invocations leaked wrappers: {committed}"
+
+
+def test_informational_invocation_under_exhausted_budget_refuses_without_creating(
+    tmp_path: Path,
+) -> None:
+    """F19 + pre-check: when the budget is already exhausted, an
+    informational invocation refuses WITHOUT creating any wrapper — no
+    admission residue for an attempt that cannot be admitted."""
+    from conftest import MAX_SESSION_WRAPPERS, SESSION_TEMPROOT_PREFIX
+
+    root = tmp_path / "exhausted-info-root"
+    root.mkdir()
+    retained = [
+        root / f"{SESSION_TEMPROOT_PREFIX}424242-{index}" for index in range(MAX_SESSION_WRAPPERS)
+    ]
+    for wrapper in retained:
+        wrapper.mkdir()
+    env = dict(os.environ)
+    env["PYTEST_DEBUG_TEMPROOT"] = str(root)
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "pytest", "--markers", "-p", "no:cacheprovider"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    # At exactly the budget, the create-then-check decision refuses and
+    # releases this session's just-created wrapper — the committed total
+    # stays at the budget. Early informational paths surface the refusal
+    # with pytest's own error code (the -p plugin forces configure to
+    # run, and the Exit from that stage maps to a generic nonzero exit);
+    # the classified ENVIRONMENT-ADMISSION text and the no-residue
+    # guarantee are the contract here. Real test-session runs keep the
+    # classified exit 4 (covered by
+    # test_lifecycle_budget_refusal_prevents_admission).
+    assert done.returncode != 0
+    assert "ENVIRONMENT-ADMISSION" in done.stdout + done.stderr
+    assert "exceed the retention budget" in done.stdout + done.stderr
+    assert "just-created wrapper was released" in done.stdout + done.stderr
+    committed = [
+        p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)
+    ]
+    assert len(committed) == MAX_SESSION_WRAPPERS
+
+    # Over-budget variant (budget+1 pre-created): the read-only pre-check
+    # refuses BEFORE any wrapper is created — no admission residue.
+    (root / f"{SESSION_TEMPROOT_PREFIX}424243-1000").mkdir()
+    done_over = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "pytest", "--markers", "-p", "no:cacheprovider"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done_over.returncode != 0
+    assert "ENVIRONMENT-ADMISSION" in done_over.stdout + done_over.stderr
+    assert "no wrapper was created" in done_over.stdout + done_over.stderr
+    committed = [
+        p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)
+    ]
+    assert len(committed) == MAX_SESSION_WRAPPERS + 1
+    for wrapper in retained:
+        shutil.rmtree(wrapper, ignore_errors=True)
+    shutil.rmtree(root, ignore_errors=True)
+
+
+# --- F20: refusal survives failed self-release (fault injection) -----------
+
+
+def test_over_budget_refusal_survives_failed_self_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F20 fault injection: when the over-budget self-release cannot
+    complete (directory removal fails), install raises the classified
+    WrapperBudgetExhausted with the retained wrapper's exact identity —
+    the wrapper is RETAINED, never silently dropped, and an assertion can
+    never replace the classified refusal with INTERNALERROR."""
+    import conftest
+    from conftest import (
+        MAX_SESSION_WRAPPERS,
+        SESSION_TEMPROOT_PREFIX,
+    )
+
+    parent = tmp_path / "over-budget-root"
+    parent.mkdir()
+    # Exactly at the budget: the read-only pre-check passes, the session
+    # creates its wrapper (count budget+1), and the POST-create decision
+    # refuses — exercising the self-release path under fault injection.
+    for index in range(MAX_SESSION_WRAPPERS):
+        (parent / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    real_rmdir = os.rmdir
+
+    def failing_rmdir(path, **kwargs):
+        raise OSError(131, "simulated self-recovery failure")
+
+    wrapper = None
+    try:
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        with pytest.raises(conftest.WrapperBudgetExhausted) as excinfo:
+            install_session_temproot()
+        message = str(excinfo.value)
+        assert "UNRESOLVED DISPOSITION" in message
+        assert excinfo.value.retained_path is not None
+        wrapper = Path(excinfo.value.retained_path)
+        assert wrapper.is_dir(), "retained wrapper must survive failed cleanup"
+        observed = os.lstat(wrapper)
+        assert (observed.st_dev, observed.st_ino) == (
+            excinfo.value.retained_dev,
+            excinfo.value.retained_ino,
+        )
+        assert f"device {observed.st_dev}" in message
+        assert f"inode {observed.st_ino}" in message
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
+
+
+def test_over_budget_refusal_lifecycle_exit_is_classified(tmp_path: Path) -> None:
+    """F20 lifecycle regression through the REAL pytest_configure hook:
+    with the budget exhausted past the limit, the driver exits 4 with the
+    environment classification (never INTERNALERROR 3), and this
+    session's own just-created wrapper is self-released."""
+    from conftest import MAX_SESSION_WRAPPERS, SESSION_TEMPROOT_PREFIX
+
+    root = tmp_path / "lifecycle-over-root"
+    root.mkdir()
+    for index in range(MAX_SESSION_WRAPPERS + 1):
+        (root / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
+    ample = _statvfs(f_files=1_048_576, f_favail=MIN_FREE_INODES)
+    done = _run_gate_probe(
+        collectonly=False,
+        basetemp=None,
+        cwd=str(tmp_path),
+        exact_paths={},
+        default=ample,
+        temproot=str(root),
+    )
+    assert done.returncode == 4
+    assert done.returncode != 3
+    assert "REFUSED ENVIRONMENT-ADMISSION" in done.stdout
+    assert "exceed the retention budget" in done.stdout
+    assert "ADMITTED" not in done.stdout
+    committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
+    assert len(committed) == MAX_SESSION_WRAPPERS + 1
+    shutil.rmtree(root, ignore_errors=True)
+
+
+# --- F07 architecture: barrier-synchronized admission race discriminator ----
+
+_BARRIER_PLUGIN = """
+import os, time
+from pathlib import Path
+
+_SENTINELS = Path({sentinel_dir!r})
+_real_listdir = os.listdir
+
+
+def _synced_listdir(path):
+    result = _real_listdir(path)
+    try:
+        if str(path) == {root!r}:
+            ( _SENTINELS / (".counting-%d" % os.getpid()) ).write_text("1")
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                marks = list(_SENTINELS.glob(".counting-*"))
+                if len(marks) >= 2:
+                    break
+                time.sleep(0.05)
+    except Exception:
+        pass
+    return result
+
+
+os.listdir = _synced_listdir
+""".lstrip()
+
+
+def _run_admission_race(sandbox: Path) -> list[int]:
+    """Run TWO pytest sessions concurrently in `sandbox`, synchronized at
+    the budget-decision boundary via the barrier plugin, and return the
+    child exit codes."""
+    plugin = sandbox / "barrier_plugin.py"
+    plugin.write_text(
+        _BARRIER_PLUGIN.format(sentinel_dir=str(sandbox / "sentinels"), root=str(sandbox / "root"))
+    )
+    (sandbox / "sentinels").mkdir()
+    root = sandbox / "root"
+    root.mkdir()
+    from conftest import MAX_SESSION_WRAPPERS, SESSION_TEMPROOT_PREFIX
+
+    for index in range(MAX_SESSION_WRAPPERS - 1):
+        (root / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
+    env = dict(os.environ)
+    env["PYTEST_DEBUG_TEMPROOT"] = str(root)
+    env["PYTHONPATH"] = str(sandbox)
+    procs = []
+    for index in range(2):
+        pidfile = sandbox / f"child-{index}.pid"
+        probe = sandbox / f"test_iss56_race_probe_{index}.py"
+        probe.write_text(
+            "import os, time\n"
+            "def test_probe(tmp_path):\n"
+            f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+            "    assert False, 'failing run'\n"
+        )
+        procs.append(
+            subprocess.Popen(  # noqa: S603
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    str(probe),
+                    "-p",
+                    "no:cacheprovider",
+                    "-p",
+                    "barrier_plugin",
+                ],
+                cwd=str(sandbox),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+        )
+    for proc in procs:
+        proc.communicate(timeout=300)
+    exits = [proc.returncode for proc in procs]
+    committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
+    # Sanity: the barrier must actually have synchronized both children.
+    marks = list((sandbox / "sentinels").glob(".counting-*"))
+    assert len(marks) == 2, f"barrier not exercised: {marks}"
+    return exits, len(committed)
+
+
+def test_admission_race_discriminates_check_before_create(tmp_path: Path) -> None:
+    """F07 architecture discriminator: with admissions synchronized AT
+    the budget-decision boundary, the real create-then-check algorithm
+    keeps the committed total at or under the budget (both racing
+    sessions observe the over-budget state and self-release + refuse),
+    while an unsafe check-before-create algorithm deterministically
+    commits past the budget — proving this discriminator detects it."""
+    sandbox = tmp_path / "race-real"
+    sandbox.mkdir()
+    shutil.copyfile(REPO_TESTS / "conftest.py", sandbox / "conftest.py")
+    exits, committed = _run_admission_race(sandbox)
+    from conftest import MAX_SESSION_WRAPPERS
+
+    assert set(exits) <= {1, 4}, f"unexpected exits {exits}"
+    assert committed <= MAX_SESSION_WRAPPERS, (
+        f"create-then-check exceeded the budget under a synchronized "
+        f"race: exits={exits}, committed={committed}"
+    )
+
+    # Mutation discriminator: the same synchronized race against an
+    # UNSAFE check-before-create implementation commits past the budget
+    # — demonstrating this test reliably rejects it.
+    mutated = tmp_path / "race-unsafe"
+    mutated.mkdir()
+    conftest_text = (REPO_TESTS / "conftest.py").read_text()
+    marker = "    if pre_count > MAX_SESSION_WRAPPERS:"
+    assert marker in conftest_text
+    # Move the budget decision BEFORE creation and DELETE the
+    # post-create check: the classic unsafe order.
+    mutated_text = conftest_text.replace(
+        "    if pre_count > MAX_SESSION_WRAPPERS:",
+        "    if pre_count > MAX_SESSION_WRAPPERS - 1:",
+    )
+    post_block_start = mutated_text.index("        # Create-then-check (race-authoritative)")
+    post_block_end = mutated_text.index("        return candidate", post_block_start)
+    mutated_text = mutated_text[:post_block_start] + mutated_text[post_block_end:]
+    (mutated / "conftest.py").write_text(mutated_text)
+    exits, committed = _run_admission_race(mutated)
+    assert committed > MAX_SESSION_WRAPPERS, (
+        f"discriminator failed: unsafe check-before-create stayed within "
+        f"budget (exits={exits}, committed={committed}) — the race "
+        "regression cannot detect it"
+    )

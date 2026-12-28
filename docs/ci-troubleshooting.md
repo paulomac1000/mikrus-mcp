@@ -273,7 +273,7 @@ procedure:
    * STRONGEST: exact creation custody — the `(device, inode)` identity
      recorded by the session that created the wrapper (the conftest
      records it; child sessions can publish it as an identity receipt).
-     Re-verify with `stat -c '%D %i'` immediately before removal and
+     Re-verify with `stat -c '%d %i'` immediately before removal (decimal — matching Python st_dev and the creation receipt) and
      abort on any mismatch.
    * Otherwise: another QUALIFIED, AUTHORITATIVE attribution of the
      resource to your own sessions (e.g. your own orchestration audit

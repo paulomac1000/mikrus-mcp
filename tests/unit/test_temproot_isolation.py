@@ -19,6 +19,7 @@ custody comes from the pid binding, not from directory appearance.
 from __future__ import annotations
 
 import getpass
+import json
 import os
 import shutil
 import signal
@@ -627,7 +628,9 @@ def test_release_refuses_symlink_substitution(tmp_path: Path) -> None:
     try:
         target = tmp_path / "substitution-target"
         target.mkdir()
-        wrapper.rmdir()
+        # The adopted wrapper contains its creation receipt — remove the
+        # whole adopted directory before substituting the pathname.
+        shutil.rmtree(wrapper)
         wrapper.symlink_to(target)
         assert release_session_temproot() is False
         assert wrapper.is_symlink()
@@ -1029,3 +1032,134 @@ def test_reclaim_refuses_substituted_pid_matching_wrapper(
         _reclaim_child_wrapper(receipt, child_temproot)
     assert foreign.is_dir(), "substituted foreign directory must survive"
     assert kept.is_dir(), "original directory must survive"
+
+
+# --- F18: durable creation custody (resource-local receipt) ----------------
+
+
+def test_failing_session_retains_creation_receipt(tmp_path: Path, child_temproot: Path) -> None:
+    """F18: an ordinary failing session retains its wrapper together with
+    a resource-local creation receipt binding the exact pathname to its
+    (device, inode) — post-mortem recovery can verify custody without
+    process-global state."""
+    pidfile = tmp_path / "child.pid"
+    live_test = _write_live_probe(
+        "test_iss56_receipt_fail_probe.py",
+        _probe_body(pidfile, "    assert False, 'failing run'\n"),
+    )
+    try:
+        done = _run_real_suite(live_test)
+        assert done.returncode == 1
+        child_pid = _read_child_pid(pidfile)
+        wrapper = _single_owned_wrapper(child_pid, child_temproot)
+        receipt = wrapper / "creation-receipt.json"
+        assert receipt.is_file(), "creation receipt must be published"
+        data = json.loads(receipt.read_text())
+        observed = os.lstat(wrapper)
+        assert data["name"] == wrapper.name
+        assert data["pid"] == child_pid
+        assert (data["dev"], data["ino"]) == (observed.st_dev, observed.st_ino)
+        # Owner-side recovery verifies the receipt identity, then reclaims.
+        assert (data["dev"], data["ino"]) == (observed.st_dev, observed.st_ino)
+        shutil.rmtree(wrapper)
+        assert _wrapper_glob(child_pid, child_temproot) == []
+    finally:
+        live_test.unlink(missing_ok=True)
+
+
+def test_interrupted_session_retains_creation_receipt(tmp_path: Path, child_temproot: Path) -> None:
+    """F18 under the supported SIGKILL recovery scenario: the retained
+    wrapper still carries a usable creation receipt after a hard kill."""
+    pidfile = tmp_path / "child.pid"
+    live_test = _write_live_probe(
+        "test_iss56_receipt_kill_probe.py",
+        _probe_body(pidfile, "    time.sleep(30)\n"),
+    )
+    process: subprocess.Popen[bytes] | None = None
+    child_pid: int | None = None
+    try:
+        process = subprocess.Popen(  # noqa: S603
+            [sys.executable, "-m", "pytest", "-q", str(live_test), "-p", "no:cacheprovider"],
+            cwd=str(REPO_ROOT),
+            env=dict(os.environ),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        child_pid = _read_child_pid(pidfile)
+        deadline = time.monotonic() + 30
+        started = False
+        while time.monotonic() < deadline:
+            wrappers = _wrapper_glob(child_pid, child_temproot)
+            if wrappers and list(wrappers[0].glob("pytest-of-*/pytest-*/test_probe0/started")):
+                started = True
+                break
+            time.sleep(0.2)
+        assert started, "probe never reached its body"
+        assert process.poll() is None
+        os.kill(child_pid, 0)
+        process.send_signal(signal.SIGKILL)
+        process.wait(timeout=60)
+        wrappers = _wrapper_glob(child_pid, child_temproot)
+        assert len(wrappers) == 1
+        receipt = wrappers[0] / "creation-receipt.json"
+        assert receipt.is_file(), "SIGKILLed session must retain creation evidence"
+        data = json.loads(receipt.read_text())
+        observed = os.lstat(wrappers[0])
+        assert (data["dev"], data["ino"]) == (observed.st_dev, observed.st_ino)
+        shutil.rmtree(wrappers[0])
+        assert _wrapper_glob(child_pid, child_temproot) == []
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=30)
+        live_test.unlink(missing_ok=True)
+
+
+def test_green_session_leaves_no_receipt_artifacts(tmp_path: Path, child_temproot: Path) -> None:
+    """F18: a green session's release removes the wrapper together with
+    its creation receipt — no receipt artifacts leak into the disposable
+    root."""
+    pidfile = tmp_path / "child.pid"
+    live_test = _write_live_probe(
+        "test_iss56_receipt_green_probe.py",
+        _probe_body(pidfile, "    assert True\n"),
+    )
+    try:
+        done = _run_real_suite(live_test)
+        assert done.returncode == 0, done.stdout[-400:] + done.stderr[-200:]
+        child_pid = _read_child_pid(pidfile)
+        assert _wrapper_glob(child_pid, child_temproot) == []
+        leftovers = [p.name for p in child_temproot.iterdir() if p.name == "creation-receipt.json"]
+        assert leftovers == []
+    finally:
+        live_test.unlink(missing_ok=True)
+
+
+def test_reclaim_refuses_missing_or_invalid_receipt(tmp_path: Path, child_temproot: Path) -> None:
+    """F18: missing or identity-invalid creation evidence refuses unsafe
+    reclamation — uncertainty = retain; the foreign directory survives."""
+    import json
+
+    reported = child_temproot / f"{SESSION_TEMPROOT_PREFIX}424243-12345"
+    reported.mkdir()
+    true_identity = os.lstat(reported)
+    # A MISSING receipt: reclamation cannot establish creation custody.
+    missing = child_temproot / "receipt-missing.json"
+    with pytest.raises(OSError):
+        _reclaim_child_wrapper(missing, child_temproot)
+    assert reported.is_dir()
+    # An INVALID receipt (identity points at a different inode): refused.
+    invalid = child_temproot / "receipt-invalid.json"
+    invalid.write_text(
+        json.dumps(
+            {
+                "pid": 424243,
+                "wrapper": str(reported),
+                "dev": true_identity.st_dev,
+                "ino": true_identity.st_ino + 1,
+            }
+        )
+    )
+    with pytest.raises(AssertionError, match="identity mismatch"):
+        _reclaim_child_wrapper(invalid, child_temproot)
+    assert reported.is_dir()
