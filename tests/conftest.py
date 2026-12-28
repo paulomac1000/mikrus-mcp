@@ -203,6 +203,10 @@ def _self_release_new_wrapper(
     absent (never published)" so callers report truthful dispositions."""
     parent_fd: int | None = None
     candidate_fd: int | None = None
+    # F22 residual: initialized so the outer OSError handler can never
+    # raise UnboundLocalError when a failure precedes every restoration
+    # attempt — the value truthfully states that nothing was restored.
+    restoration_outcome = "self-release failed before any restoration attempt; wrapper retained"
     try:
         parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         # Re-verify the wrapper binding at its recorded pathname.
@@ -255,35 +259,60 @@ def _self_release_new_wrapper(
         def _restore_receipt() -> str:
             if receipt_data is None:
                 return "custody receipt absent (never published)"
+            restored_fd: int | None = None
+            created_here = False
             try:
-                restored = os.open(
+                restored_fd = os.open(
                     CREATION_RECEIPT_NAME,
                     os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
                     0o600,
                     dir_fd=candidate_fd,
                 )
-                try:
-                    _write_all(restored, receipt_data)
-                    verify = os.lstat(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
-                    if not stat.S_ISREG(verify.st_mode):
-                        raise OSError(2, "restored receipt is not a regular file")
-                finally:
-                    os.close(restored)
+                # From this point the partial receipt file was created by
+                # THIS invocation (F26: cleanup authority is bound to
+                # actual creation, never to the pathname).
+                created_here = True
+                _write_all(restored_fd, receipt_data)
+                verify = os.lstat(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
+                if not stat.S_ISREG(verify.st_mode):
+                    raise OSError(2, "restored receipt is not a regular file")
                 return "custody receipt restored and verified"
             except OSError as restore_error:
-                # Remove the PARTIAL receipt file this session created —
-                # the retained wrapper then truthfully has NO usable
-                # receipt (uncertainty documented in the outcome).
-                try:
-                    os.unlink(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
-                except OSError:
-                    pass
+                if created_here:
+                    # Remove the PARTIAL receipt file this session
+                    # created — and report the ACTUAL cleanup result
+                    # (never claim removal when the unlink failed).
+                    try:
+                        os.unlink(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
+                        cleanup = "partial receipt removed"
+                    except OSError as unlink_error:
+                        cleanup = (
+                            "partial receipt REMAINS at the receipt "
+                            f"pathname (unlink failed: {unlink_error!r})"
+                        )
+                elif isinstance(restore_error, FileExistsError):
+                    # F26: a file at the receipt pathname already exists
+                    # and was NOT created by this invocation — it is
+                    # never deleted here.
+                    cleanup = (
+                        "a file already exists at the receipt pathname "
+                        "and was NOT created by this invocation; it was "
+                        "left untouched and its ownership is unknown"
+                    )
+                else:
+                    cleanup = (
+                        "no receipt file was created by this restoration "
+                        "attempt; nothing was deleted"
+                    )
                 return (
                     "custody receipt RESTORATION FAILED "
-                    f"({restore_error!r}) — partial receipt removed; the "
-                    "retained wrapper has NO usable receipt; treat it "
-                    "as unverified"
+                    f"({restore_error!r}) — {cleanup}; the retained "
+                    "wrapper has NO usable receipt; treat it as "
+                    "unverified"
                 )
+            finally:
+                if restored_fd is not None:
+                    os.close(restored_fd)
 
         # Identity re-check on the descriptor right before removal.
         fst = os.fstat(candidate_fd)
@@ -600,9 +629,10 @@ def install_session_temproot() -> Path | None:
                 message + "UNRESOLVED DISPOSITION: this session could not safely "
                 "remove its own just-created wrapper; it is RETAINED at "
                 f"{candidate} (device {identity[0]}, inode {identity[1]}); "
-                "recover it per docs/ci-troubleshooting.md §5 after "
-                "verifying that exact identity. This is an environment "
-                "precondition failure, not a product test failure.",
+                f"{self_release_outcome}; recover it per "
+                "docs/ci-troubleshooting.md §5 after verifying that exact "
+                "identity. This is an environment precondition failure, "
+                "not a product test failure.",
                 retained_path=str(candidate),
                 retained_dev=identity[0],
                 retained_ino=identity[1],

@@ -1840,3 +1840,332 @@ sys.exit(0)
     receipt = retained[0] / "creation-receipt.json"
     assert receipt.is_file(), "rollback must restore the custody receipt"
     shutil.rmtree(root, ignore_errors=True)
+
+
+# --- F22 residual: early-failure rollback outcome must never be unbound ------
+
+
+def test_self_release_early_open_failure_returns_truthful_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F22 residual (supervisor reproduction): an OSError raised BEFORE
+    any restoration attempt (here: the parent-directory open fails) must
+    return ``(False, truthful outcome)`` — never UnboundLocalError from
+    the outer handler referencing an unassigned restoration outcome."""
+    parent = tmp_path / "early-fail-parent"
+    parent.mkdir()
+    wrapper = parent / "mikrus-mcp-pytest-424242-early"
+    wrapper.mkdir()
+    real_open = os.open
+
+    def failing_parent_open(path, flags, *args, **kwargs):
+        if str(path) == str(parent):
+            raise OSError(13, "injected parent-open failure")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", failing_parent_open)
+    released, outcome = _self_release_new_wrapper(
+        wrapper, parent, (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
+    )
+    monkeypatch.setattr(os, "open", real_open)
+    assert released is False
+    assert outcome, "outcome must be a truthful non-empty string"
+    assert "restored" not in outcome, (
+        f"no restoration was attempted; outcome must not claim one: {outcome!r}"
+    )
+    assert "RESTORATION FAILED" not in outcome, (
+        f"no restoration was attempted; outcome must not claim a restoration failure: {outcome!r}"
+    )
+    # The wrapper was never touched (the failure preceded any mutation).
+    assert wrapper.is_dir()
+
+
+# --- F26: restoration cleanup must never delete a receipt it did not create -
+
+
+def test_restoration_never_deletes_foreign_sentinel_at_receipt_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F26 (supervisor reproduction): a foreign actor recreates a file
+    at the receipt pathname between this session's receipt unlink and
+    the restoration attempt. The restoration open fails with
+    FileExistsError — this invocation did NOT create that file — so the
+    error handler must NOT unlink it. The foreign sentinel must survive
+    with unchanged bytes and identity."""
+    import conftest
+
+    parent = tmp_path / "sentinel-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper = None
+    real_rmdir = os.rmdir
+    real_unlink = os.unlink
+    sentinel_state: dict[str, object] = {}
+    foreign_bytes = b'{"foreign-actor": true}\n'
+    try:
+        wrapper = install_session_temproot()
+        assert wrapper is not None
+        identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
+
+        def failing_rmdir(path, **kwargs):
+            raise OSError(131, "injected rmdir failure")
+
+        def competing_unlink(path, **kwargs):
+            # Perform the session's OWN receipt unlink, then simulate a
+            # foreign actor recreating a sentinel at the same pathname.
+            # The hook unpatches itself afterwards so the handler's
+            # cleanup unlink runs the REAL unlink (no masked recreation).
+            real_unlink(path, **kwargs)
+            if Path(str(path)).name == "creation-receipt.json":
+                fd = os.open(
+                    wrapper / "creation-receipt.json",
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                )
+                try:
+                    os.write(fd, foreign_bytes)
+                finally:
+                    os.close(fd)
+                st = os.lstat(wrapper / "creation-receipt.json")
+                sentinel_state["dev"] = st.st_dev
+                sentinel_state["ino"] = st.st_ino
+                os.unlink = real_unlink
+
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        monkeypatch.setattr(os, "unlink", competing_unlink)
+        released, outcome = _self_release_new_wrapper(wrapper, parent, identity)
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        assert released is False
+        assert "RESTORATION FAILED" in outcome, (
+            f"restoration was blocked; outcome must say so: {outcome!r}"
+        )
+        # The foreign sentinel SURVIVED with unchanged bytes/identity.
+        assert (wrapper / "creation-receipt.json").is_file(), (
+            "F26: the error handler deleted a receipt file this invocation did NOT create"
+        )
+        assert (wrapper / "creation-receipt.json").read_bytes() == foreign_bytes
+        st = os.lstat(wrapper / "creation-receipt.json")
+        assert (st.st_dev, st.st_ino) == (
+            sentinel_state["dev"],
+            sentinel_state["ino"],
+        )
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
+
+
+def test_restoration_cleanup_failure_is_reported_not_claimed_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F26 truthfulness: when the OWNED partial receipt cleanup unlink
+    FAILS, the outcome must report the receipt REMAINS — never claim
+    "partial receipt removed"."""
+    import conftest
+
+    parent = tmp_path / "unlinkfail-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper = None
+    real_rmdir = os.rmdir
+    real_unlink = os.unlink
+    try:
+        wrapper = install_session_temproot()
+        assert wrapper is not None
+        identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
+
+        def failing_rmdir(path, **kwargs):
+            raise OSError(131, "injected rmdir failure")
+
+        def enospc_write(fd, data):
+            raise OSError(28, "injected ENOSPC during restoration")
+
+        cleanup_attempts: list[str] = []
+        receipt_unlink_calls = 0
+
+        def failing_cleanup_unlink(path, **kwargs):
+            nonlocal receipt_unlink_calls
+            if Path(str(path)).name != "creation-receipt.json":
+                return real_unlink(path, **kwargs)
+            receipt_unlink_calls += 1
+            if receipt_unlink_calls == 1:
+                # #1 is the helper's OWN receipt unlink — must succeed so
+                # the restoration path actually creates an owned partial.
+                return real_unlink(path, **kwargs)
+            cleanup_attempts.append(Path(str(path)).name)
+            raise OSError(1, "injected cleanup unlink failure")
+
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        monkeypatch.setattr(os, "unlink", failing_cleanup_unlink)
+        monkeypatch.setattr(conftest, "_write_all", enospc_write)
+        released, outcome = _self_release_new_wrapper(wrapper, parent, identity)
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        assert released is False
+        assert cleanup_attempts == ["creation-receipt.json"], (
+            f"cleanup must have been attempted exactly once for the "
+            f"owned partial: {cleanup_attempts!r}"
+        )
+        assert "partial receipt removed" not in outcome, (
+            f"unlink FAILED; outcome must not claim removal: {outcome!r}"
+        )
+        assert "REMAINS" in outcome, f"outcome must report the receipt remains: {outcome!r}"
+        assert (wrapper / "creation-receipt.json").is_file()
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
+
+
+# --- F23 residual: the ACTUAL over-budget caller must propagate the outcome -
+
+
+def test_over_budget_hook_retained_message_carries_self_release_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F23 residual: through the REAL pytest_configure admission path,
+    a post-create budget overflow (race window: pre-check under budget,
+    post-check over) with FAILED rollback must raise the classified
+    Exit 4 whose message carries the truthful self-release outcome and
+    the retained identity — and must not delete any foreign wrapper."""
+    import _pytest.outcomes
+    import conftest
+    from conftest import MAX_SESSION_WRAPPERS
+
+    parent = tmp_path / "over-budget-parent"
+    parent.mkdir()
+    foreign_wrappers = []
+    for index in range(MAX_SESSION_WRAPPERS - 1):
+        foreign = parent / f"mikrus-mcp-pytest-424242-foreign-{index}"
+        foreign.mkdir()
+        foreign_wrappers.append(foreign)
+
+    counter_sequence = iter([MAX_SESSION_WRAPPERS - 1, MAX_SESSION_WRAPPERS + 1])
+
+    def race_counter(root, **kwargs):
+        return next(counter_sequence)
+
+    monkeypatch.setattr(conftest, "_count_owned_wrappers", race_counter)
+
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    real_rmdir = os.rmdir
+    try:
+
+        def failing_rmdir(path, **kwargs):
+            raise OSError(131, "injected rmdir failure")
+
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+
+        class _Option:
+            collectonly = False
+            basetemp = None
+
+        class _Config:
+            option = _Option()
+            rootpath = tmp_path
+
+        cwd = os.getcwd()
+        os.chdir(tmp_path)
+        try:
+            conftest.pytest_configure(_Config())
+            raise AssertionError("pytest_configure must refuse (Exit)")
+        except _pytest.outcomes.Exit as stop:
+            monkeypatch.setattr(os, "rmdir", real_rmdir)
+            assert stop.returncode == 4, f"exit code must stay 4: {stop.returncode}"
+            message = str(stop)
+            assert "custody receipt restored and verified" in message, (
+                "F23 residual: the actual over-budget caller omitted the "
+                f"truthful self-release outcome: {message!r}"
+            )
+            assert "RETAINED" in message
+            assert "mikrus-mcp-pytest-" in message
+        finally:
+            os.chdir(cwd)
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        # Foreign wrappers untouched; exactly one own wrapper retained.
+        for foreign in foreign_wrappers:
+            assert foreign.is_dir(), f"foreign wrapper was modified: {foreign}"
+        retained = [
+            p
+            for p in parent.iterdir()
+            if p.name.startswith("mikrus-mcp-pytest-")
+            and p.name not in {f.name for f in foreign_wrappers}
+        ]
+        assert len(retained) == 1, (
+            f"exactly the session's own wrapper must be retained: {retained!r}"
+        )
+        assert (retained[0] / "creation-receipt.json").is_file(), (
+            "restoration succeeded in this scenario; the receipt must "
+            "be present on the retained wrapper"
+        )
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
