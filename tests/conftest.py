@@ -33,10 +33,15 @@ MIN_FREE_INODES = 262_144
 # retained evidence; later green sessions never prune it, so accumulation
 # is exactly countable and admission refuses (exit 4) once the budget is
 # exhausted — naming the pattern for exact-identity operator reclamation.
-# The budget counts RETAINED evidence only: owned wrappers whose embedded
-# pid is no longer a running process. Live wrappers (this session and any
-# concurrent foreign consumer) are active resources and never trigger the
-# refusal.
+# The budget counts ALL owned wrappers (retained evidence AND active
+# sessions) in the same-UID ownership boundary, enforced create-then-
+# check at admission: each session's wrapper exists (exclusive mkdir)
+# before the authoritative count, so racing sessions cannot both commit
+# past it — an over-budget session releases its own just-created wrapper
+# and refuses. The bound covers sessions running this conftest revision;
+# interruption between creation and rollback leaves owned-format residue
+# with a creation receipt (recoverable per runbook), and older revisions
+# or foreign writers are outside what admission can enforce.
 MAX_SESSION_WRAPPERS = 4
 
 # Creation-clock injection point: tests may replace this with a controlled
@@ -130,14 +135,15 @@ def _count_owned_wrappers(
     root: Path,
     *,
     listdir_fn: Callable[[str], list[str]] = os.listdir,
-    stat_fn: Callable[[Path], os.stat_result] = os.stat,
+    stat_fn: Callable[[Path], os.stat_result] = os.lstat,
     euid_fn: Callable[[], int] = os.geteuid,
 ) -> int:
     """Count owned-format wrapper directories under ``root`` that belong
     to the current UID (AF-1: the budget governs the ownership boundary
     this conftest can actually reclaim — foreign-UID or malformed-name
     entries neither consume the allowance nor are ever adopted or
-    deleted). Symlinks never count."""
+    deleted). ``lstat`` is used so directory symlinks never count; list
+    errors propagate (callers refuse fail-closed)."""
     names = listdir_fn(str(root))
     euid = euid_fn()
     count = 0
@@ -149,7 +155,7 @@ def _count_owned_wrappers(
             observed = stat_fn(candidate)
         except OSError:
             continue  # unobservable entry: not adopted, not counted
-        if not stat.S_ISDIR(observed.st_mode) or stat.S_ISLNK(observed.st_mode):
+        if not stat.S_ISDIR(observed.st_mode):
             continue
         if observed.st_uid != euid:
             continue  # foreign owner: outside this budget's boundary
@@ -158,40 +164,95 @@ def _count_owned_wrappers(
 
 
 def _self_release_new_wrapper(candidate: Path, parent: Path, identity: tuple[int, int]) -> bool:
-    """F20: remove the JUST-CREATED empty wrapper after a failed
-    admission decision. Identity-bound and descriptor-anchored: the
-    recorded (dev, ino) is re-verified through the canonical parent
-    descriptor, the creation receipt is unlinked first, then the empty
-    directory is rmdir'd. Returns True only when the positive absence
-    readback confirms removal; any unexpected condition RETAINS the
-    wrapper (the caller reports the unresolved disposition)."""
+    """F20: remove the JUST-CREATED wrapper after a failed admission
+    decision. Every mutation is bound to a verified descriptor: the
+    wrapper fd is opened once (O_NOFOLLOW), its fstat must match the
+    recorded identity, only this session's own artifacts (the creation
+    receipt and its tmp file) may be present, each is unlinked through
+    that fd, the directory is rmdir'd through the canonical parent
+    descriptor, and a positive absence readback confirms removal. Any
+    swapped-in substitute, unexpected content, or failure RETAINS the
+    resource (the caller reports the unresolved disposition)."""
     parent_fd: int | None = None
-    receipt_fd: int | None = None
+    candidate_fd: int | None = None
     try:
         parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        observed = os.lstat(candidate.name, dir_fd=parent_fd)
-        if (observed.st_dev, observed.st_ino) != identity:
+        # Re-verify the wrapper binding at its recorded pathname.
+        bound = os.lstat(candidate.name, dir_fd=parent_fd)
+        if (bound.st_dev, bound.st_ino) != identity:
             return False
-        with os.scandir(candidate) as entries:
+        candidate_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fst = os.fstat(candidate_fd)
+        if (fst.st_dev, fst.st_ino) != identity:
+            return False
+        allowed = {CREATION_RECEIPT_NAME, "creation-receipt.json.tmp"}
+        with os.scandir(candidate_fd) as entries:
             content = {entry.name for entry in entries}
-        unexpected = content - {CREATION_RECEIPT_NAME}
+        unexpected = content - allowed
         if unexpected:
             return False  # not the just-created empty state: retain
-        receipt_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        receipt_stat = os.lstat(CREATION_RECEIPT_NAME, dir_fd=receipt_fd)
-        if not stat.S_ISREG(receipt_stat.st_mode):
+        # Read the custody receipt BEFORE removing anything: if the final
+        # rmdir fails, the evidence is restored (F20/CodeRabbit 7520).
+        receipt_data: bytes | None = None
+        if CREATION_RECEIPT_NAME in content:
+            receipt_fd = os.open(
+                CREATION_RECEIPT_NAME,
+                os.O_RDONLY | os.O_NOFOLLOW,
+                dir_fd=candidate_fd,
+            )
+            try:
+                receipt_data = os.read(receipt_fd, 65536)
+            finally:
+                os.close(receipt_fd)
+        for name in content:
+            entry_stat = os.lstat(name, dir_fd=candidate_fd)
+            if not stat.S_ISREG(entry_stat.st_mode):
+                return False
+        for name in content:
+            os.unlink(name, dir_fd=candidate_fd)
+        # Identity re-check on the descriptor right before removal.
+        fst = os.fstat(candidate_fd)
+        if (fst.st_dev, fst.st_ino) != identity:
+            if receipt_data is not None:
+                restored = os.open(
+                    CREATION_RECEIPT_NAME,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=candidate_fd,
+                )
+                try:
+                    os.write(restored, receipt_data)
+                finally:
+                    os.close(restored)
             return False
-        os.unlink(CREATION_RECEIPT_NAME, dir_fd=receipt_fd)
-        os.rmdir(candidate.name, dir_fd=parent_fd)
+        try:
+            os.rmdir(candidate.name, dir_fd=parent_fd)
+        except OSError:
+            pass
         try:
             os.lstat(candidate.name, dir_fd=parent_fd)
         except FileNotFoundError:
-            return True  # positive absence readback
+            return True  # positive absence readback (verified removal)
+        # Removal did not complete: restore custody evidence.
+        if receipt_data is not None:
+            try:
+                restored = os.open(
+                    CREATION_RECEIPT_NAME,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=candidate_fd,
+                )
+                try:
+                    os.write(restored, receipt_data)
+                finally:
+                    os.close(restored)
+            except OSError:
+                pass
         return False
     except OSError:
         return False
     finally:
-        for fd in (receipt_fd, parent_fd):
+        for fd in (candidate_fd, parent_fd):
             if fd is not None:
                 try:
                     os.close(fd)
@@ -275,22 +336,63 @@ def install_session_temproot() -> Path | None:
         # exact pathname and filesystem identity to this creation, is
         # written BEFORE the admitted test body can execute, and survives
         # ordinary failure and SIGKILL — so post-mortem recovery per the
-        # runbook can verify custody instead of guessing. The release scan
-        # recognizes exactly this regular file and removes it with the
-        # wrapper; a substituted or invalid receipt never grants deletion
-        # authority (uncertainty = retain).
-        receipt = {
-            "name": candidate.name,
-            "pid": os.getpid(),
-            "token_ms": stamp,
-            "dev": observed.st_dev,
-            "ino": observed.st_ino,
-        }
-        receipt_tmp = candidate / "creation-receipt.json.tmp"
-        receipt_path = candidate / CREATION_RECEIPT_NAME
-        with open(receipt_tmp, "w") as receipt_file:
-            json.dump(receipt, receipt_file)
-        os.replace(receipt_tmp, receipt_path)
+        # runbook can verify custody instead of guessing. Publication is
+        # descriptor-anchored (the wrapper fd is identity-verified, the
+        # tmp receipt is created O_EXCL|O_NOFOLLOW through it, and the
+        # replace is dir_fd-bound), so a pathname swap cannot direct the
+        # write outside the wrapper. Publication failure is handled
+        # without losing wrapper custody: the just-created wrapper is
+        # safely released, or retained with its identity reported (F20).
+        wrapper_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd_stat = os.fstat(wrapper_fd)
+            if (fd_stat.st_dev, fd_stat.st_ino) != identity:
+                raise OSError(
+                    f"substituted after creation: {candidate} identity no "
+                    "longer matches the verified descriptor"
+                )
+            receipt = {
+                "name": candidate.name,
+                "pid": os.getpid(),
+                "token_ms": stamp,
+                "dev": observed.st_dev,
+                "ino": observed.st_ino,
+            }
+            receipt_tmp_fd = os.open(
+                "creation-receipt.json.tmp",
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=wrapper_fd,
+            )
+            try:
+                os.write(receipt_tmp_fd, json.dumps(receipt).encode())
+            finally:
+                os.close(receipt_tmp_fd)
+            os.replace(
+                "creation-receipt.json.tmp",
+                CREATION_RECEIPT_NAME,
+                src_dir_fd=wrapper_fd,
+                dst_dir_fd=wrapper_fd,
+            )
+        except OSError as receipt_error:
+            released = _self_release_new_wrapper(candidate, parent, identity)
+            if released:
+                raise
+            raise WrapperBudgetExhausted(
+                "ENVIRONMENT-ADMISSION: creation-custody receipt could "
+                f"not be published for {candidate} ({receipt_error!r}); "
+                "the wrapper could not be safely self-released and is "
+                "RETAINED at that pathname "
+                f"(device {identity[0]}, inode {identity[1]}); recover it "
+                "per docs/ci-troubleshooting.md §5 after verifying that "
+                "exact identity. This is an environment precondition "
+                "failure, not a product test failure.",
+                retained_path=str(candidate),
+                retained_dev=identity[0],
+                retained_ino=identity[1],
+            ) from receipt_error
+        finally:
+            os.close(wrapper_fd)
         _session_temproot = candidate
         _session_temproot_identity = identity
         _session_temproot_parent = parent
@@ -409,8 +511,8 @@ def release_session_temproot() -> bool:
         return False
 
     open_fds: list[int] = []
-    # Own creation-custody receipt: (name, wrapper_fd, dev, ino).
-    receipt_unlinks: list[tuple[str, int, int, int]] = []
+    # Own creation-custody receipt: (name, wrapper_fd, dev, ino, data).
+    receipt_unlinks: list[tuple[str, int, int, int, bytes]] = []
     # Wrapper-level symlinks: (name, container_fd, link_dev, link_ino).
     top_symlinks: list[tuple[str, int, int, int]] = []
     # Intermediate-level symlinks additionally carry their intermediate's
@@ -446,12 +548,22 @@ def release_session_temproot() -> bool:
                             follow_symlinks=False
                         ):
                             receipt_stat = entry.stat(follow_symlinks=False)
+                            receipt_fd = os.open(
+                                entry.name,
+                                os.O_RDONLY | os.O_NOFOLLOW,
+                                dir_fd=wrapper_fd,
+                            )
+                            try:
+                                receipt_data = os.read(receipt_fd, 65536)
+                            finally:
+                                os.close(receipt_fd)
                             receipt_unlinks.append(
                                 (
                                     entry.name,
                                     wrapper_fd,
                                     receipt_stat.st_dev,
                                     receipt_stat.st_ino,
+                                    receipt_data,
                                 )
                             )
                             continue  # own creation custody evidence
@@ -570,16 +682,6 @@ def release_session_temproot() -> bool:
                         break
                     os.unlink(name, dir_fd=container_fd)
             if mutation_error is None:
-                for name, wfd, dev, ino in receipt_unlinks:
-                    receipt_stat = os.lstat(name, dir_fd=wfd)
-                    if not stat.S_ISREG(receipt_stat.st_mode):
-                        mutation_error = f"creation receipt replaced: {name}"
-                        break
-                    if (receipt_stat.st_dev, receipt_stat.st_ino) != (dev, ino):
-                        mutation_error = f"creation receipt substituted: {name}"
-                        break
-                    os.unlink(name, dir_fd=wfd)
-            if mutation_error is None:
                 for name, wfd, dev, ino in empty_intermediates:
                     current_stat = os.lstat(name, dir_fd=wfd)
                     if not stat.S_ISDIR(current_stat.st_mode):
@@ -599,7 +701,57 @@ def release_session_temproot() -> bool:
                 ):
                     mutation_error = f"wrapper substituted before final removal: {wrapper}"
                 else:
-                    os.rmdir(wrapper.name, dir_fd=parent_fd)
+                    # Custody evidence is unlinked LAST, immediately
+                    # before the wrapper rmdir (F20/CodeRabbit: if removal
+                    # fails afterwards, the retained wrapper must keep its
+                    # durable identity record).
+                    for name, wfd, dev, ino, _data in receipt_unlinks:
+                        receipt_stat = os.lstat(name, dir_fd=wfd)
+                        if not stat.S_ISREG(receipt_stat.st_mode):
+                            mutation_error = f"creation receipt replaced: {name}"
+                            break
+                        if (receipt_stat.st_dev, receipt_stat.st_ino) != (
+                            dev,
+                            ino,
+                        ):
+                            mutation_error = f"creation receipt substituted: {name}"
+                            break
+                        os.unlink(name, dir_fd=wfd)
+                    if mutation_error is not None:
+                        pass
+                    else:
+                        try:
+                            os.rmdir(wrapper.name, dir_fd=parent_fd)
+                        except OSError as rmdir_error:
+                            # Restore the custody receipt through the
+                            # verified wrapper descriptor.
+                            try:
+                                for name, wfd, _dev, _ino, data in receipt_unlinks:
+                                    restored_fd = os.open(
+                                        name,
+                                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                        0o600,
+                                        dir_fd=wfd,
+                                    )
+                                    try:
+                                        os.write(restored_fd, data)
+                                    finally:
+                                        os.close(restored_fd)
+                                restore_note = "custody receipt restored; "
+                            except OSError:
+                                restore_note = "custody receipt RESTORATION FAILED; "
+                            mutation_error = (
+                                f"{restore_note}wrapper removal failed "
+                                f"({rmdir_error!r}); RETAINED at its "
+                                "pathname with the recorded identity"
+                            )
+                if mutation_error is None:
+                    try:
+                        os.lstat(wrapper.name, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        mutation_error = "wrapper still present after removal (readback failed)"
     except OSError as error:
         mutation_error = f"lifecycle failed: {error!r}"
     finally:
@@ -708,75 +860,6 @@ def inode_admission_failure(
             "failing/interrupted sessions), or run on a filesystem "
             "with more inode headroom. This is an environment "
             "precondition failure, not a product test failure."
-        )
-    return None
-
-
-def wrapper_budget_failure(
-    root: Path,
-    *,
-    budget: int = MAX_SESSION_WRAPPERS,
-    listdir_fn: Callable[[str], list[str]] = os.listdir,
-) -> str | None:
-    """Return a refusal message when the number of owned wrappers under
-    ``root`` exceeds the retention budget, else ``None``.
-
-    The budget bounds ALL owned wrappers under the root — retained
-    evidence AND active sessions alike. Combined with the create-then-
-    check admission in :func:`pytest_configure` (each session atomically
-    creates its own wrapper via exclusive ``mkdir`` and only then
-    counts), this keeps the committed total at or under the budget even
-    when sessions race: a session that pushes the count past the budget
-    releases its own just-created wrapper and refuses. Simultaneous
-    admissions may over-refuse — the safe direction. Symlinks never
-    count. An unenumerable root refuses fail-closed. On filesystems that
-    never report an inode limit (``f_files == 0``) the inode floor in
-    :func:`inode_admission_failure` cannot fire, but this budget always
-    applies.
-    """
-    try:
-        names = listdir_fn(str(root))
-    except FileNotFoundError:
-        return None
-    except OSError as error:
-        return (
-            "ENVIRONMENT-ADMISSION: cannot enumerate session wrappers "
-            f"under {root} ({error}); refusing to start fail-closed. "
-            "This is an environment precondition failure, not a product "
-            "test failure."
-        )
-    # AF-1 ownership boundary: only owned-format wrappers (full
-    # <prefix><pid>-<epoch-ms> name) belonging to the current UID count —
-    # foreign-UID or malformed entries neither consume the allowance nor
-    # are adopted or deleted.
-    accumulated = 0
-    euid = os.geteuid()
-    for name in names:
-        if not _OWNED_NAME_RE.fullmatch(name):
-            continue
-        candidate = root / name
-        try:
-            observed = candidate.stat()
-        except OSError:
-            continue
-        if (
-            stat.S_ISDIR(observed.st_mode)
-            and not stat.S_ISLNK(observed.st_mode)
-            and observed.st_uid == euid
-        ):
-            accumulated += 1
-    if accumulated > budget:
-        return (
-            f"ENVIRONMENT-ADMISSION: {accumulated} "
-            f"{SESSION_TEMPROOT_PREFIX}* session wrappers under {root} "
-            f"exceed the retention budget ({budget}); the budget bounds "
-            "retained evidence from failing/interrupted sessions plus "
-            "active sessions, and later green sessions do not prune "
-            "retained evidence. Release wrappers you own per "
-            "docs/ci-troubleshooting.md section 5 (exact-identity "
-            "verification), or run on a filesystem with a reported inode "
-            "limit and more headroom. This is an environment precondition "
-            "failure, not a product test failure."
         )
     return None
 

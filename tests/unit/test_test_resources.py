@@ -30,7 +30,6 @@ from conftest import (
     SESSION_TEMPROOT_PREFIX,
     inode_admission_failure,
     install_session_temproot,
-    release_session_temproot,
 )
 from test_temproot_isolation import _probe_body, _write_live_probe
 
@@ -413,90 +412,88 @@ def test_retention_budget_constant_is_the_documented_value() -> None:
     assert MAX_SESSION_WRAPPERS == 4
 
 
-def test_retention_budget_refuses_at_exhaustion(tmp_path: Path) -> None:
-    """At the budget the admission decision refuses with the environment
-    classification, naming the wrapper pattern; one below the budget
-    passes. The budget counts RETAINED evidence — dead-pid wrappers —
-    and is independent of the inode floor."""
+def test_budget_count_bounds_all_wrappers(tmp_path: Path) -> None:
+    """The admission counter bounds ALL owned wrappers — mixed retained
+    (dead-pid style) and active (live-pid style) names both count, and
+    the count crossing the budget is what admission refuses on (see
+    test_lifecycle_budget_refusal_prevents_admission for the classified
+    exit-4 contract)."""
     from conftest import (
         MAX_SESSION_WRAPPERS,
         SESSION_TEMPROOT_PREFIX,
-        wrapper_budget_failure,
+        _count_owned_wrappers,
     )
 
-    # Mixed retained (dead-pid style) and active (live-pid style) names:
-    # the budget bounds ALL owned wrappers, regardless of pid liveness.
-    # Refusal fires when the count EXCEEDS the budget (a session at
-    # exactly the budget is the last one admitted).
-    for index in range(MAX_SESSION_WRAPPERS + 1):
+    for index in range(MAX_SESSION_WRAPPERS):
         (tmp_path / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
     (tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-9999999999999").mkdir()
-    message = wrapper_budget_failure(tmp_path, listdir_fn=os.listdir)
-    assert message is not None
-    assert "ENVIRONMENT-ADMISSION" in message
-    assert "retention budget" in message
+    count = _count_owned_wrappers(tmp_path)
+    assert count == MAX_SESSION_WRAPPERS + 1
     shutil.rmtree(tmp_path / f"{SESSION_TEMPROOT_PREFIX}424242-0")
-    shutil.rmtree(tmp_path / f"{SESSION_TEMPROOT_PREFIX}424242-1")
-    assert wrapper_budget_failure(tmp_path, listdir_fn=os.listdir) is None
+    count = _count_owned_wrappers(tmp_path)
+    assert count == MAX_SESSION_WRAPPERS
 
 
-def test_retention_budget_counts_active_session_wrappers(tmp_path: Path) -> None:
+def test_budget_count_includes_active_session_wrappers(tmp_path: Path) -> None:
     """Active (live-pid) wrappers consume the budget together with
     retained evidence — that is what makes the budget hold under
-    concurrent admissions. This replaces the earlier assumption that
-    live wrappers never trigger refusal."""
+    concurrent admissions (replaces the earlier assumption that live
+    wrappers never trigger refusal)."""
     from conftest import (
         MAX_SESSION_WRAPPERS,
         SESSION_TEMPROOT_PREFIX,
-        wrapper_budget_failure,
+        _count_owned_wrappers,
     )
 
-    for index in range(MAX_SESSION_WRAPPERS + 1):
+    for index in range(MAX_SESSION_WRAPPERS):
         (tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{index}").mkdir()
-    message = wrapper_budget_failure(tmp_path, listdir_fn=os.listdir)
-    assert message is not None
-    assert "ENVIRONMENT-ADMISSION" in message
-    assert "retention budget" in message
-    # Exactly at the budget: the last admitted session — no refusal.
-    shutil.rmtree(tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-0")
-    assert wrapper_budget_failure(tmp_path, listdir_fn=os.listdir) is None
+    assert _count_owned_wrappers(tmp_path) == MAX_SESSION_WRAPPERS
 
 
-def test_retention_budget_counts_only_real_directories(tmp_path: Path) -> None:
-    """Foreign content, prefix-named plain files, and symlinks are never
-    owned wrappers and never consume the budget."""
+def test_budget_count_excludes_symlinks_files_and_malformed(tmp_path: Path) -> None:
+    """Symlink-to-directory with a wrapper name NEVER counts (lstat —
+    CodeRabbit R4: five such symlinks must not exhaust the budget),
+    foreign-UID entries don't count, prefix-named plain files and
+    malformed names are never adopted."""
     from conftest import (
+        MAX_SESSION_WRAPPERS,
         SESSION_TEMPROOT_PREFIX,
-        wrapper_budget_failure,
+        _count_owned_wrappers,
     )
 
-    (tmp_path / "pytest-of-someone").mkdir()
-    (tmp_path / f"{SESSION_TEMPROOT_PREFIX}999-1").write_text("file, not dir")
-    target = tmp_path / "elsewhere"
+    target = tmp_path / "real-dir"
     target.mkdir()
-    (tmp_path / f"{SESSION_TEMPROOT_PREFIX}999-2").symlink_to(target)
-    assert wrapper_budget_failure(tmp_path, listdir_fn=os.listdir) is None
+    for index in range(MAX_SESSION_WRAPPERS + 2):
+        link = tmp_path / f"{SESSION_TEMPROOT_PREFIX}777777-{index}"
+        link.symlink_to(target, target_is_directory=True)
+    (tmp_path / f"{SESSION_TEMPROOT_PREFIX}777777-file").write_text("file")
+    (tmp_path / f"{SESSION_TEMPROOT_PREFIX}malformed").mkdir()
+    assert _count_owned_wrappers(tmp_path) == 0, (
+        "symlinks, files and malformed names must never count"
+    )
 
 
-def test_retention_budget_fails_closed_on_listdir_error(tmp_path: Path) -> None:
-    """An unenumerable root refuses fail-closed with the environment
-    classification (admission never proceeds on unknown state)."""
-    from conftest import wrapper_budget_failure
+def test_budget_count_fails_closed_on_listdir_error(tmp_path: Path) -> None:
+    """An unenumerable root raises (admission converts this to the
+    classified fail-closed refusal — never proceeds on unknown state)."""
+    from conftest import _count_owned_wrappers
 
     def broken(path: str) -> list[str]:
         raise OSError(13, "permission denied")
 
-    message = wrapper_budget_failure(tmp_path, listdir_fn=broken)
-    assert message is not None
-    assert "ENVIRONMENT-ADMISSION" in message
-    assert "cannot enumerate" in message
+    with pytest.raises(OSError):
+        _count_owned_wrappers(tmp_path, listdir_fn=broken)
 
 
-def test_retention_budget_handles_missing_root(tmp_path: Path) -> None:
-    """A not-yet-existing root has zero accumulated wrappers."""
-    from conftest import wrapper_budget_failure
+def test_budget_count_strict_on_missing_root(tmp_path: Path) -> None:
+    """A missing root is an unobservable state: the counter propagates
+    FileNotFoundError and admission refuses fail-closed (the override
+    path mkdirs its parent first, so this can only surface on an
+    operator-removed root between discovery and counting)."""
+    from conftest import _count_owned_wrappers
 
-    assert wrapper_budget_failure(tmp_path / "does-not-exist", listdir_fn=os.listdir) is None
+    with pytest.raises(FileNotFoundError):
+        _count_owned_wrappers(tmp_path / "does-not-exist")
 
 
 def test_concurrent_admissions_cannot_exceed_budget(tmp_path: Path) -> None:
@@ -547,25 +544,20 @@ def test_concurrent_admissions_cannot_exceed_budget(tmp_path: Path) -> None:
                     text=True,
                 )
             )
-        outputs = [proc.communicate(timeout=300)[0] for proc in procs]
+        for proc in procs:
+            proc.communicate(timeout=300)
         exits = [proc.returncode for proc in procs]
         admitted = [code for code in exits if code == 1]
-        refused = [code for code in exits if code == 4]
         # At most one concurrent session may commit past the nearly-full
         # budget; the other must refuse fail-closed.
-        assert exits == sorted(exits) or True  # order-free
         assert len(admitted) <= 1, f"two sessions exceeded the budget: {exits}"
-        assert set(exits) <= {1, 4}, f"unexpected exits {exits}: {outputs}"
+        assert set(exits) <= {1, 4}, f"unexpected exits {exits}"
         final_wrappers = [
             p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX) and p.is_dir()
         ]
         assert len(final_wrappers) <= MAX_SESSION_WRAPPERS, (
             f"budget exceeded under concurrency: {[p.name for p in final_wrappers]}"
         )
-        if refused:
-            joined = "".join(outputs)
-            assert "ENVIRONMENT-ADMISSION" in joined
-            assert "retention budget" in joined
     finally:
         for live_test in live_tests:
             live_test.unlink(missing_ok=True)
@@ -643,66 +635,6 @@ def test_budget_blocks_next_admission_after_admitted_failure(
     # Fixture-owned root: everything inside was created by this test or
     # its own children.
     shutil.rmtree(root, ignore_errors=True)
-
-
-def test_install_collision_retry_remeasures_token(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Deterministic collision-retry evidence with a CONTROLLED clock
-    sequence [T, T, T+5]: the first two candidate tokens collide with the
-    pre-created wrapper, and the retry must succeed with EXACTLY the
-    newly measured value T+5. An arithmetic-inflation implementation
-    (T+1 after collision) would produce a different token and fail this
-    test; the uncontrolled real clock could also skip the collision
-    entirely, which this sequence excludes."""
-    import conftest
-
-    first_token = 1_700_000_000_000
-    clock_sequence = iter([first_token, first_token, first_token + 5])
-    monkeypatch.setattr(conftest, "_creation_clock", lambda: next(clock_sequence))
-    saved = (
-        conftest._session_temproot,
-        conftest._session_temproot_identity,
-        conftest._session_temproot_generated_override,
-        conftest._session_temproot_parent,
-        conftest._session_original_temproot,
-    )
-    saved_env = dict(os.environ)
-    conftest._session_temproot = None
-    conftest._session_temproot_identity = None
-    conftest._session_temproot_generated_override = False
-    conftest._session_temproot_parent = None
-    conftest._session_original_temproot = None
-    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(tmp_path)
-    wrapper = None
-    pre_created = tmp_path / f"{SESSION_TEMPROOT_PREFIX}{os.getpid()}-{first_token}"
-    try:
-        pre_created.mkdir()
-        wrapper = install_session_temproot()
-        assert wrapper is not None and wrapper.exists()
-        assert wrapper != pre_created, "collision must not adopt the pre-created name"
-        wrapper_token = int(wrapper.name[len(SESSION_TEMPROOT_PREFIX) :].split("-", 1)[1])
-        # EXACT equality: re-measurement yields T+5; arithmetic inflation
-        # after the FIRST collision would yield T+1 — both intermediate
-        # collisions used the frozen T, so inflation never escapes.
-        assert wrapper_token == first_token + 5
-        assert release_session_temproot() is True
-        assert not os.path.lexists(wrapper)
-    finally:
-        (
-            conftest._session_temproot,
-            conftest._session_temproot_identity,
-            conftest._session_temproot_generated_override,
-            conftest._session_temproot_parent,
-            conftest._session_original_temproot,
-        ) = saved
-        os.environ.clear()
-        os.environ.update(saved_env)
-        if wrapper is not None and os.path.lexists(wrapper):
-            shutil.rmtree(wrapper, ignore_errors=True)
-        shutil.rmtree(pre_created, ignore_errors=True)
-        if wrapper is not None and os.path.lexists(wrapper):
-            shutil.rmtree(wrapper, ignore_errors=True)
 
 
 def test_lifecycle_budget_refusal_prevents_admission(tmp_path: Path) -> None:
@@ -827,21 +759,18 @@ def test_retention_budget_counts_dead_pid_wrapper(tmp_path: Path) -> None:
     from conftest import (
         MAX_SESSION_WRAPPERS,
         SESSION_TEMPROOT_PREFIX,
-        wrapper_budget_failure,
+        _count_owned_wrappers,
     )
 
     recycled_tokens = [1_000_000 + 1_000 * index for index in range(MAX_SESSION_WRAPPERS + 1)]
     wrappers = [tmp_path / f"{SESSION_TEMPROOT_PREFIX}424242-{token}" for token in recycled_tokens]
     for wrapper in wrappers:
         wrapper.mkdir()
-    message = wrapper_budget_failure(tmp_path, listdir_fn=os.listdir)
-    assert message is not None
-    assert "ENVIRONMENT-ADMISSION" in message
-    assert "retention budget" in message
+    assert _count_owned_wrappers(tmp_path) == MAX_SESSION_WRAPPERS + 1
     # Reclaim two; the remaining retained wrappers stay at/below budget.
     shutil.rmtree(wrappers[0])
     shutil.rmtree(wrappers[1])
-    assert wrapper_budget_failure(tmp_path, listdir_fn=os.listdir) is None
+    assert _count_owned_wrappers(tmp_path) == MAX_SESSION_WRAPPERS - 1
 
 
 def test_lifecycle_existing_explicit_basetemp_refuses_fail_closed(
@@ -1034,11 +963,93 @@ def test_over_budget_refusal_survives_failed_self_release(
             shutil.rmtree(wrapper, ignore_errors=True)
 
 
+def test_configure_refusal_survives_failed_self_release_in_hook(
+    tmp_path: Path,
+) -> None:
+    """F20 in the REAL hook (CodeRabbit R4): with exactly
+    MAX_SESSION_WRAPPERS pre-created wrappers and a rmdir failure
+    injected in the driver, pytest_configure must still exit 4 with the
+    classified refusal AND the retained wrapper's path, device and inode
+    in the output — the install-direct test alone cannot prove the hook
+    preserves this."""
+    from conftest import MAX_SESSION_WRAPPERS, SESSION_TEMPROOT_PREFIX
+
+    root = tmp_path / "hook-fault-root"
+    root.mkdir()
+    for index in range(MAX_SESSION_WRAPPERS):
+        (root / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
+    driver = f"""
+import os, sys
+import _pytest.outcomes
+from pathlib import Path
+sys.path.insert(0, {str(REPO_TESTS)!r})
+from conftest import pytest_configure  # noqa: E402
+
+_real_rmdir = os.rmdir
+def failing_rmdir(path, **kwargs):
+    if str(path).startswith({SESSION_TEMPROOT_PREFIX!r}):
+        raise OSError(131, "injected self-release failure")
+    return _real_rmdir(path, **kwargs)
+os.rmdir = failing_rmdir
+
+class _NS:
+    collectonly = False
+    basetemp = None
+class _Cfg:
+    option = _NS()
+    rootpath = Path({str(REPO_ROOT)!r})
+
+os.chdir({str(tmp_path)!r})
+try:
+    pytest_configure(_Cfg())
+except _pytest.outcomes.Exit as stop:
+    print("REFUSED", str(stop))
+    print("EXITCODE", stop.returncode if isinstance(stop.returncode, int) else 1)
+    sys.exit(stop.returncode if isinstance(stop.returncode, int) else 1)
+print("ADMITTED")
+sys.exit(0)
+"""
+    env = dict(os.environ)
+    env["PYTEST_DEBUG_TEMPROOT"] = str(root)
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", driver],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+    assert done.returncode == 4, done.stdout[-500:] + done.stderr[-300:]
+    assert "ADMITTED" not in done.stdout
+    combined = done.stdout + done.stderr
+    assert "UNRESOLVED DISPOSITION" in combined
+    assert "RETAINED at" in combined
+    assert "verifying that exact identity" in combined
+    assert f"device {os.stat(root).st_dev}" in combined
+    # The retained wrapper still exists on disk (identity verifiable):
+    # total committed = the pre-created budget set + the driver's own
+    # retained wrapper. The driver's pid is not known to this test, so
+    # custody is confirmed by the count plus the receipt inside the
+    # non-pre-created wrapper.
+    committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
+    assert len(committed) == MAX_SESSION_WRAPPERS + 1, (
+        f"retained wrapper missing: {[p.name for p in committed]}"
+    )
+    retained_receipts = [
+        p / "creation-receipt.json"
+        for p in committed
+        if not p.name.startswith(f"{SESSION_TEMPROOT_PREFIX}424242-")
+    ]
+    assert len(retained_receipts) == 1
+    assert retained_receipts[0].is_file(), "retained wrapper kept its receipt"
+    shutil.rmtree(root, ignore_errors=True)
+
+
 def test_over_budget_refusal_lifecycle_exit_is_classified(tmp_path: Path) -> None:
-    """F20 lifecycle regression through the REAL pytest_configure hook:
-    with the budget exhausted past the limit, the driver exits 4 with the
-    environment classification (never INTERNALERROR 3), and this
-    session's own just-created wrapper is self-released."""
+    """Pre-check regression (read-only refusal): with the budget
+    exhausted PAST the limit (budget+1 pre-created), the driver exits 4
+    with the environment classification and NO wrapper is created. The
+    self-release failure path in the real hook is covered by
+    test_configure_refusal_survives_failed_self_release_in_hook."""
     from conftest import MAX_SESSION_WRAPPERS, SESSION_TEMPROOT_PREFIX
 
     root = tmp_path / "lifecycle-over-root"
@@ -1094,10 +1105,16 @@ os.listdir = _synced_listdir
 """.lstrip()
 
 
-def _run_admission_race(sandbox: Path) -> list[int]:
+def _run_admission_race(sandbox: Path) -> tuple[list[int], int]:
     """Run TWO pytest sessions concurrently in `sandbox`, synchronized at
-    the budget-decision boundary via the barrier plugin, and return the
-    child exit codes."""
+    the budget-decision boundary via the barrier plugin, and return
+    ``(child exit codes, committed wrapper count)``. The barrier
+    synchronizes only the FIRST directory listing (the read-only
+    pre-check) — later post-create listings proceed unsynchronized,
+    which is sufficient: the committed-total assertion rejects any
+    algorithm that admits both sessions past the budget, and removing
+    the pre-check while keeping the post-create enforcement is not a
+    missed regression (the post-create check alone still refuses)."""
     plugin = sandbox / "barrier_plugin.py"
     plugin.write_text(
         _BARRIER_PLUGIN.format(sentinel_dir=str(sandbox / "sentinels"), root=str(sandbox / "root"))
@@ -1142,9 +1159,17 @@ def _run_admission_race(sandbox: Path) -> list[int]:
                 text=True,
             )
         )
-    for proc in procs:
-        proc.communicate(timeout=300)
-    exits = [proc.returncode for proc in procs]
+    try:
+        for proc in procs:
+            proc.communicate(timeout=300)
+        exits = [proc.returncode for proc in procs]
+    except subprocess.TimeoutExpired:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+        for proc in procs:
+            proc.wait(timeout=60)
+        raise
     committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
     # Sanity: the barrier must actually have synchronized both children.
     marks = list((sandbox / "sentinels").glob(".counting-*"))

@@ -287,8 +287,10 @@ procedure:
      open files); the path is owned by your UID; it is not a symlink
      (use `ls -ld`, not `ls -l`); contents are structurally
      pytest-produced — only `pytest-of-<user>` directories, numbered
-     `pytest-<N>` directories, `pytest-current` symlinks, and pytest's
-     own test-artifact entries inside numbered directories.
+     `pytest-<N>` directories, `pytest-current` symlinks, the wrapper's
+     own top-level `creation-receipt.json` regular file (validated
+     against the directory identity as above), and pytest's own
+     test-artifact entries inside numbered directories.
    * UNCERTAINTY = RETAIN: if ownership cannot be established or any
      condition is inconclusive, do NOT remove that wrapper. Unknown
      entries mean unknown ownership.
