@@ -190,16 +190,18 @@ def _self_release_new_wrapper(
     candidate: Path,
     parent: Path,
     identity: tuple[int, int],
-    created_names: frozenset[str],
+    created: dict[str, tuple[int, int]],
 ) -> tuple[bool, str]:
     """F20: remove the JUST-CREATED wrapper after a failed admission
     decision. Every mutation is bound to a verified descriptor: the
     wrapper fd is opened once (O_NOFOLLOW), its fstat must match the
-    recorded identity, and ONLY names this session actually created
-    (``created_names`` — actual creation custody, never a basename
-    allowlist) are unlinked; any other content (a foreign actor can
-    create files inside the fresh wrapper before this session's
-    exclusive open) RETAINS the wrapper with nothing deleted. The
+    recorded identity, and ONLY artifacts this session actually created
+    (``created`` — name → (device, inode) captured at creation, actual
+    creation custody, never a basename allowlist) are unlinked, and only
+    while the current entry still holds THAT identity (a same-UID actor
+    can replace an artifact after creation; the replacement is foreign
+    content). Any other or substituted content RETAINS the wrapper with
+    nothing deleted. The
     directory is rmdir'd through the canonical parent descriptor only
     when its entire content was this session's own, and a positive
     absence readback confirms removal. Any swapped-in substitute,
@@ -229,10 +231,13 @@ def _self_release_new_wrapper(
         with os.scandir(candidate_fd) as entries:
             content = {entry.name for entry in entries}
         # F26 (Codex 5077484588): deletion authority is bound to ACTUAL
-        # creation, never to a basename allowlist — a same-UID actor can
-        # create a file inside the fresh wrapper before this session's
-        # exclusive open, and that file must survive the rollback.
-        uncreated = content - created_names
+        # creation and to the CREATION-TIME identity — never to a
+        # basename allowlist. A same-UID actor can create a file inside
+        # the fresh wrapper before this session's exclusive open, or
+        # replace an artifact after creation; in both cases the entry at
+        # the created name is foreign content that must survive the
+        # rollback untouched.
+        uncreated = content - created.keys()
         if uncreated:
             return False, (
                 "content this session did not create is present in the "
@@ -263,6 +268,23 @@ def _self_release_new_wrapper(
             entry_stat = os.lstat(name, dir_fd=candidate_fd)
             if not stat.S_ISREG(entry_stat.st_mode):
                 return False, "wrapper content is not regular: retain"
+            recorded_identity = created.get(name)
+            if (
+                recorded_identity is not None
+                and (
+                    entry_stat.st_dev,
+                    entry_stat.st_ino,
+                )
+                != recorded_identity
+            ):
+                return False, (
+                    f"{name!r} was substituted after this session created "
+                    "it (creation identity device "
+                    f"{recorded_identity[0]}, inode {recorded_identity[1]}; "
+                    f"now device {entry_stat.st_dev}, inode "
+                    f"{entry_stat.st_ino}): nothing was deleted; the "
+                    "wrapper is retained with the substitute untouched"
+                )
         for name in content:
             os.unlink(name, dir_fd=candidate_fd)
 
@@ -523,11 +545,13 @@ def install_session_temproot() -> Path | None:
         # identity); identity uncertain/substituted → NOTHING is deleted,
         # the resource is retained and the uncertainty is reported.
         wrapper_fd: int | None = None
-        # F26: exactly what THIS session created inside the wrapper —
-        # the rollback's deletion authority (a basename allowlist would
-        # let it consume a same-UID actor's file pre-created in the
-        # fresh directory before this session's exclusive open).
-        created_names: set[str] = set()
+        # F26: exactly what THIS session created inside the wrapper,
+        # with each artifact's creation-time (device, inode) — the
+        # rollback's deletion authority (a basename allowlist would let
+        # it consume a same-UID actor's file pre-created in the fresh
+        # directory before this session's exclusive open, or a
+        # replacement substituted after creation).
+        created: dict[str, tuple[int, int]] = {}
         try:
             wrapper_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             fd_stat = os.fstat(wrapper_fd)
@@ -562,7 +586,11 @@ def install_session_temproot() -> Path | None:
                 0o600,
                 dir_fd=wrapper_fd,
             )
-            created_names.add("creation-receipt.json.tmp")
+            tmp_stat = os.fstat(receipt_tmp_fd)
+            created["creation-receipt.json.tmp"] = (
+                tmp_stat.st_dev,
+                tmp_stat.st_ino,
+            )
             try:
                 _write_all(receipt_tmp_fd, json.dumps(receipt).encode())
             finally:
@@ -581,12 +609,11 @@ def install_session_temproot() -> Path | None:
                 dst_dir_fd=wrapper_fd,
                 follow_symlinks=False,
             )
-            created_names.add(CREATION_RECEIPT_NAME)
+            created[CREATION_RECEIPT_NAME] = created.pop("creation-receipt.json.tmp")
             os.unlink("creation-receipt.json.tmp", dir_fd=wrapper_fd)
-            created_names.discard("creation-receipt.json.tmp")
         except OSError as establishment_error:
             released, restoration_outcome = _self_release_new_wrapper(
-                candidate, parent, identity, frozenset(created_names)
+                candidate, parent, identity, created
             )
             if released:
                 # Identity-bound rollback succeeded: nothing retained —
@@ -636,7 +663,7 @@ def install_session_temproot() -> Path | None:
         except OSError as error:
             _detach_session_state(candidate)
             released, enumeration_restoration = _self_release_new_wrapper(
-                candidate, parent, identity, frozenset(created_names)
+                candidate, parent, identity, created
             )
             if released:
                 raise WrapperBudgetExhausted(
@@ -665,7 +692,7 @@ def install_session_temproot() -> Path | None:
             )
             _detach_session_state(candidate)
             released, self_release_outcome = _self_release_new_wrapper(
-                candidate, parent, identity, frozenset(created_names)
+                candidate, parent, identity, created
             )
             if released:
                 raise WrapperBudgetExhausted(

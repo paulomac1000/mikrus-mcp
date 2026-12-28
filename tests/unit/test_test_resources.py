@@ -1415,6 +1415,12 @@ def test_budget_count_unobservable_entry_counts_conservatively(tmp_path: Path) -
 # --- F22: restoration outcome propagation (Cases A and B) -------------------
 
 
+def _receipt_identity(wrapper: Path) -> dict[str, tuple[int, int]]:
+    """Creation identity of an established wrapper's custody receipt."""
+    st = os.lstat(wrapper / "creation-receipt.json")
+    return {"creation-receipt.json": (st.st_dev, st.st_ino)}
+
+
 def test_self_release_case_a_rmdir_failure_restoration_succeeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1453,7 +1459,7 @@ def test_self_release_case_a_rmdir_failure_restoration_succeeds(
 
         monkeypatch.setattr(os, "rmdir", failing_rmdir)
         released, outcome = _self_release_new_wrapper(
-            wrapper, parent, identity, frozenset({"creation-receipt.json"})
+            wrapper, parent, identity, _receipt_identity(wrapper)
         )
         assert released is False
         assert outcome == "custody receipt restored and verified", (
@@ -1522,7 +1528,7 @@ def test_self_release_case_b_rmdir_and_restoration_fail(
         monkeypatch.setattr(os, "rmdir", failing_rmdir)
         monkeypatch.setattr(conftest, "_write_all", enospc_write)
         released, outcome = _self_release_new_wrapper(
-            wrapper, parent, identity, frozenset({"creation-receipt.json"})
+            wrapper, parent, identity, _receipt_identity(wrapper)
         )
         assert released is False
         assert "RESTORATION FAILED" in outcome, (
@@ -1607,7 +1613,7 @@ def test_over_budget_caller_does_not_rely_on_tuple_truthiness(
 
         monkeypatch.setattr(os, "rmdir", failing_rmdir)
         released, outcome = conftest._self_release_new_wrapper(
-            wrapper, parent, identity, frozenset({"creation-receipt.json"})
+            wrapper, parent, identity, _receipt_identity(wrapper)
         )
         assert released is False
         # Only rmdir was injected: restoration SUCCEEDS and the outcome
@@ -1879,7 +1885,7 @@ def test_self_release_early_open_failure_returns_truthful_outcome(
         wrapper,
         parent,
         (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino),
-        frozenset(),
+        {},
     )
     monkeypatch.setattr(os, "open", real_open)
     assert released is False
@@ -1961,7 +1967,7 @@ def test_restoration_never_deletes_foreign_sentinel_at_receipt_name(
         monkeypatch.setattr(os, "rmdir", failing_rmdir)
         monkeypatch.setattr(os, "unlink", competing_unlink)
         released, outcome = _self_release_new_wrapper(
-            wrapper, parent, identity, frozenset({"creation-receipt.json"})
+            wrapper, parent, identity, _receipt_identity(wrapper)
         )
         monkeypatch.setattr(os, "rmdir", real_rmdir)
         monkeypatch.setattr(os, "unlink", real_unlink)
@@ -2070,7 +2076,7 @@ def test_restoration_failure_attempts_no_cleanup_unlink(
         monkeypatch.setattr(os, "unlink", window_unlink)
         monkeypatch.setattr(conftest, "_write_all", enospc_write)
         released, outcome = _self_release_new_wrapper(
-            wrapper, parent, identity, frozenset({"creation-receipt.json"})
+            wrapper, parent, identity, _receipt_identity(wrapper)
         )
         monkeypatch.setattr(os, "rmdir", real_rmdir)
         monkeypatch.setattr(os, "unlink", real_unlink)
@@ -2163,7 +2169,7 @@ def test_restoration_observation_failure_reports_unknown_not_absence(
         monkeypatch.setattr(os, "lstat", counting_lstat)
         monkeypatch.setattr(conftest, "_write_all", enospc_write)
         released, outcome = _self_release_new_wrapper(
-            wrapper, parent, identity, frozenset({"creation-receipt.json"})
+            wrapper, parent, identity, _receipt_identity(wrapper)
         )
         monkeypatch.setattr(os, "rmdir", real_rmdir)
         monkeypatch.setattr(os, "lstat", real_lstat)
@@ -2354,7 +2360,7 @@ def test_restoration_cleanup_verifies_identity_before_unlink(
         monkeypatch.setattr(os, "rmdir", failing_rmdir)
         monkeypatch.setattr(conftest, "_write_all", replacing_write)
         released, outcome = _self_release_new_wrapper(
-            wrapper, parent, identity, frozenset({"creation-receipt.json"})
+            wrapper, parent, identity, _receipt_identity(wrapper)
         )
         monkeypatch.setattr(os, "rmdir", real_rmdir)
         monkeypatch.setattr(os, "unlink", real_unlink)
@@ -2664,6 +2670,109 @@ def test_receipt_publication_never_replaces_foreign_file(
     finally:
         monkeypatch.setattr(os, "replace", real_replace)
         monkeypatch.setattr(os, "link", real_link)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
+
+
+def test_admission_rollback_verifies_created_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F26 rollback identity variant (Codex 5077484588 follow-up): a
+    same-UID actor replaces the temporary receipt AFTER its exclusive
+    creation but before publication fails. The rollback must compare
+    the entry's (dev, ino) with the identity captured at creation — a
+    substituted file must survive untouched inside the retained
+    wrapper, and no clean "nothing retained" release may be claimed."""
+    import conftest
+    from conftest import install_session_temproot
+
+    parent = tmp_path / "identity-rollback-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper: Path | None = None
+    real_write = os.write
+    foreign_bytes = b'{"substituted-after-creation": true}\n'
+    try:
+
+        def swapping_write(fd, data):
+            # Perform the real receipt write, then REPLACE the tmp in
+            # place (a foreign actor unlinks ours and creates its own at
+            # the same pathname), and fail the publication write with
+            # ENOSPC. No extra content remains, so only creation-time
+            # identity binding can protect the substitute from the
+            # rollback's unlink.
+            real_write(fd, data)
+            tmp_path_str = os.readlink(f"/proc/self/fd/{fd}")
+            wrapper_dir_fd = os.open(os.path.dirname(tmp_path_str), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.unlink("creation-receipt.json.tmp", dir_fd=wrapper_dir_fd)
+                sfd = os.open(
+                    "creation-receipt.json.tmp",
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                    dir_fd=wrapper_dir_fd,
+                )
+                try:
+                    real_write(sfd, foreign_bytes)
+                finally:
+                    os.close(sfd)
+            finally:
+                os.close(wrapper_dir_fd)
+            raise OSError(28, "injected ENOSPC after substitution")
+
+        monkeypatch.setattr(os, "write", swapping_write)
+        raised: Exception | None = None
+        try:
+            wrapper = install_session_temproot()
+        except Exception as exc:  # noqa: BLE001 - classified refusals are asserted below
+            raised = exc
+        monkeypatch.setattr(os, "write", real_write)
+        message = ""
+        if raised is not None:
+            from conftest import WrapperBudgetExhausted
+
+            assert isinstance(raised, WrapperBudgetExhausted)
+            message = str(raised)
+            retained = getattr(raised, "retained_path", None)
+            if retained is not None:
+                wrapper = Path(retained)
+        else:
+            wrapper = conftest._session_temproot
+        assert wrapper is not None and wrapper.is_dir(), (
+            f"the wrapper was deleted instead of retained: {message!r}"
+        )
+        assert "rolled back (nothing retained)" not in message, (
+            f"the rollback consumed a substituted file yet claimed a clean release: {message!r}"
+        )
+        # The foreign sentinel SURVIVED with unchanged bytes.
+        assert (wrapper / "creation-receipt.json.tmp").is_file(), (
+            "the rollback deleted the substituted file this session did not create"
+        )
+        assert (wrapper / "creation-receipt.json.tmp").read_bytes() == foreign_bytes
+    finally:
+        monkeypatch.setattr(os, "write", real_write)
         (
             conftest._session_temproot,
             conftest._session_temproot_identity,

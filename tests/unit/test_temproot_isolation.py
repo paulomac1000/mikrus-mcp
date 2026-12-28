@@ -1217,7 +1217,15 @@ def test_self_release_refuses_rename_and_replace_swap(
         monkeypatch.setattr(os, "scandir", swapping_scandir)
         original_receipt = (wrapper / "creation-receipt.json").read_bytes()
         released, outcome = _self_release_new_wrapper(
-            wrapper, parent, identity, frozenset({"creation-receipt.json"})
+            wrapper,
+            parent,
+            identity,
+            {
+                "creation-receipt.json": (
+                    (wrapper / "creation-receipt.json").stat().st_dev,
+                    (wrapper / "creation-receipt.json").stat().st_ino,
+                )
+            },
         )
         assert released is False
         # The binding-change refusal restores the custody receipt into
