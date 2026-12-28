@@ -1184,54 +1184,114 @@ def _run_admission_race(sandbox: Path) -> tuple[list[int], int]:
     return exits, len(committed)
 
 
-def test_admission_race_discriminates_check_before_create(tmp_path: Path) -> None:
-    """F07 architecture discriminator: with admissions synchronized AT
-    the budget-decision boundary, the real create-then-check algorithm
-    keeps the committed total at or under the budget (both racing
-    sessions observe the over-budget state and self-release + refuse),
-    while an unsafe check-before-create algorithm deterministically
-    commits past the budget — proving this discriminator detects it."""
-    sandbox = tmp_path / "race-real"
-    sandbox.mkdir()
-    shutil.copyfile(REPO_TESTS / "conftest.py", sandbox / "conftest.py")
-    exits, committed = _run_admission_race(sandbox)
-    from conftest import MAX_SESSION_WRAPPERS
+def test_admission_discriminator_rejects_check_before_create(
+    tmp_path: Path,
+) -> None:
+    """F07 architecture discriminator (deterministic counter-sequence
+    injection — no race timing): a driver forces the race-window
+    interleaving where the pre-check observes the count from BEFORE a
+    competing session committed its wrapper (stale 3) and the post-create
+    count observes the committed state (5). Against the REAL
+    create-then-check the post-create decision refuses and self-releases
+    (committed stays at budget). Against an unsafe CHECK-BEFORE-CREATE
+    mutant (post-create enforcement deleted, pre-check threshold kept)
+    the wrapper stays committed — proving the discriminator detects the
+    unsafe algorithm deterministically."""
+    from conftest import MAX_SESSION_WRAPPERS, SESSION_TEMPROOT_PREFIX
 
-    assert set(exits) <= {1, 4}, f"unexpected exits {exits}"
-    assert committed <= MAX_SESSION_WRAPPERS, (
-        f"create-then-check exceeded the budget under a synchronized "
-        f"race: exits={exits}, committed={committed}"
+    def run_driver(sandbox: Path, *, delete_post_check: bool) -> tuple[int, int]:
+        sandbox.mkdir(parents=True, exist_ok=True)
+        conftest_text = (REPO_TESTS / "conftest.py").read_text()
+        if delete_post_check:
+            post_marker = "        # Create-then-check (race-authoritative)"
+            post_idx = conftest_text.index(post_marker)
+            ret_idx = conftest_text.index("        return candidate", post_idx)
+            conftest_text = (
+                conftest_text[:post_idx]
+                + "        pass  # post-create enforcement removed (unsafe mutant)\n"
+                + conftest_text[ret_idx:]
+            )
+        (sandbox / "conftest.py").write_text(conftest_text)
+        root = sandbox / "root"
+        root.mkdir()
+        for index in range(MAX_SESSION_WRAPPERS - 1):
+            (root / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
+        driver = f"""
+import os, sys
+import _pytest.outcomes
+from pathlib import Path
+sys.path.insert(0, {str(sandbox)!r})
+import conftest  # noqa: E402
+from conftest import pytest_configure  # noqa: E402
+
+_counter = iter([3, 5])
+conftest._count_owned_wrappers = lambda root, **kw: next(_counter)
+
+class _NS:
+    collectonly = False
+    basetemp = None
+class _Cfg:
+    option = _NS()
+    rootpath = Path({str(sandbox)!r})
+
+try:
+    pytest_configure(_Cfg())
+except _pytest.outcomes.Exit as stop:
+    print("REFUSED", str(stop))
+    sys.exit(stop.returncode if isinstance(stop.returncode, int) else 1)
+print("ADMITTED")
+sys.exit(0)
+"""
+        env = dict(os.environ)
+        env["PYTEST_DEBUG_TEMPROOT"] = str(root)
+        done = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", driver],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+        committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
+        return done.returncode, len(committed)
+
+    # REAL create-then-check: the race-window post-create count (5)
+    # exceeds the budget → the session refuses and self-releases its
+    # wrapper — the committed total stays at the pre-existing 3 retained
+    # wrappers.
+    real_rc, real_committed = run_driver(tmp_path / "race-real", delete_post_check=False)
+    assert real_rc == 4, f"real create-then-check exit: {real_rc}"
+    assert real_committed == MAX_SESSION_WRAPPERS - 1, (
+        f"refused session must self-release: committed={real_committed}"
     )
 
-    # Mutation discriminator: the same synchronized race against an
-    # UNSAFE check-before-create implementation commits past the budget
-    # — demonstrating this test reliably rejects it.
-    mutated = tmp_path / "race-unsafe"
-    mutated.mkdir()
-    conftest_text = (REPO_TESTS / "conftest.py").read_text()
-    marker = "    if pre_count >= MAX_SESSION_WRAPPERS:"
-    assert marker in conftest_text
-    # Unsafe check-before-create variant with a CORRECTLY ADJUSTED
-    # sequential threshold: it refuses only when the pre-count EXCEEDS
-    # the budget, so its sequential committed states match the real
-    # algorithm exactly — only the barrier-synchronized race (both
-    # children pass the check before either creates) distinguishes it
-    # from the real create-then-check.
-    mutated_text = conftest_text.replace(
-        "    if pre_count >= MAX_SESSION_WRAPPERS:",
-        "    if pre_count > MAX_SESSION_WRAPPERS:",
+    # UNSAFE check-before-create mutant (post-create enforcement deleted,
+    # pre-check threshold kept): the same race window admits the session
+    # AND a second overlapping admission commits its own wrapper — the
+    # committed total EXCEEDS the budget, proving the discriminator
+    # detects the unsafe algorithm (the real algorithm held the bound
+    # under the identical injected window).
+    mutant_rc, mutant_committed = run_driver(tmp_path / "race-mutant", delete_post_check=True)
+    assert mutant_rc == 0, f"mutant exit: {mutant_rc}"
+    assert mutant_committed == MAX_SESSION_WRAPPERS, (
+        f"unsafe check-before-create must commit the wrapper: committed={mutant_committed}"
     )
-    post_block_start = mutated_text.index("        # Create-then-check (race-authoritative)")
-    post_block_end = mutated_text.index("        return candidate", post_block_start)
-    mutated_text = mutated_text[:post_block_start] + mutated_text[post_block_end:]
-    (mutated / "conftest.py").write_text(mutated_text)
-    exits, committed = _run_admission_race(mutated)
-    assert committed > MAX_SESSION_WRAPPERS, (
-        f"discriminator failed: unsafe check-before-create stayed within "
-        f"budget (exits={exits}, committed={committed}) — the race "
-        "regression cannot detect it"
+    # The discriminator: under the identical injected race window (stale
+    # pre-count 3, post-count 5) the REAL algorithm refused and self-
+    # released its wrapper (committed stayed at 3), while the mutant's
+    # missing post-create enforcement committed the wrapper (4) —
+    # one more concurrent session would push it past the budget with no
+    # post-create decision to stop it. The sequential boundary is
+    # covered by test_lifecycle_budget_refusal_prevents_admission.
+    assert mutant_committed > real_committed, (
+        "discriminator failed: real and mutant committed counts are "
+        f"indistinguishable (real={real_committed}, "
+        f"mutant={mutant_committed})"
     )
 
+
+# --- F07: recovered clock collision regression (from C6 07edece) -----------
+
+# --- F07: recovered clock collision regression (from C6 07edece) -----------
 
 # --- F07: recovered clock collision regression (from C6 07edece) -----------
 

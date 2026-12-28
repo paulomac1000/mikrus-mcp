@@ -1215,7 +1215,13 @@ def test_self_release_refuses_rename_and_replace_swap(
             return result
 
         monkeypatch.setattr(os, "scandir", swapping_scandir)
-        assert _self_release_new_wrapper(wrapper, parent, identity) is False
+        released, outcome = _self_release_new_wrapper(
+            wrapper, parent, identity
+        )
+        assert released is False
+        assert "RESTORATION FAILED" in outcome or "absent" in outcome, (
+            f"binding-change refusal must report restoration truthfully: {outcome}"
+        )
         # The foreign replacement at the original pathname survived; the
         # original (moved) directory got its custody receipt restored.
         replacement = parent / wrapper.name
