@@ -2169,3 +2169,96 @@ def test_over_budget_hook_retained_message_carries_self_release_outcome(
         ) = saved
         os.environ.clear()
         os.environ.update(saved_env)
+
+
+def test_restoration_cleanup_verifies_identity_before_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F26/P2 (Codex fault injection): the receipt pathname is
+    renamed-and-replaced DURING restoration (foreign sentinel created
+    between open and write). The cleanup must verify the pathname still
+    holds THIS invocation's partial (dev+ino) before unlinking — a
+    replacement must survive untouched, and the outcome must say so
+    instead of claiming "partial receipt removed"."""
+    import conftest
+
+    parent = tmp_path / "replace-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper = None
+    real_rmdir = os.rmdir
+    real_unlink = os.unlink
+    foreign_bytes = b'{"replaced-during-restoration": true}\n'
+    sentinel_state: dict[str, object] = {}
+    try:
+        wrapper = install_session_temproot()
+        assert wrapper is not None
+        identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
+
+        def failing_rmdir(path, **kwargs):
+            raise OSError(131, "injected rmdir failure")
+
+        def replacing_write(fd, data):
+            # Simulate a foreign actor renaming our partial away and
+            # putting a sentinel at the receipt pathname WHILE the
+            # restoration write is in flight, then failing the write.
+            receipt = wrapper / "creation-receipt.json"
+            os.rename(receipt, wrapper / "creation-receipt.json.partial-moved")
+            sfd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(sfd, foreign_bytes)
+            finally:
+                os.close(sfd)
+            st = os.lstat(receipt)
+            sentinel_state["dev"] = st.st_dev
+            sentinel_state["ino"] = st.st_ino
+            raise OSError(28, "injected ENOSPC after replacement")
+
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        monkeypatch.setattr(conftest, "_write_all", replacing_write)
+        released, outcome = _self_release_new_wrapper(wrapper, parent, identity)
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        assert released is False
+        # The replacement SURVIVED with unchanged bytes and identity.
+        assert (wrapper / "creation-receipt.json").is_file(), (
+            "F26/P2: cleanup deleted the pathname replacement instead of this invocation's partial"
+        )
+        assert (wrapper / "creation-receipt.json").read_bytes() == foreign_bytes
+        st = os.lstat(wrapper / "creation-receipt.json")
+        assert (st.st_dev, st.st_ino) == (
+            sentinel_state["dev"],
+            sentinel_state["ino"],
+        )
+        # The outcome must NOT claim "partial receipt removed".
+        assert "partial receipt removed" not in outcome, (
+            f"the pathname held a replacement; outcome must not claim "
+            f"our partial was removed: {outcome!r}"
+        )
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)

@@ -261,6 +261,7 @@ def _self_release_new_wrapper(
                 return "custody receipt absent (never published)"
             restored_fd: int | None = None
             created_here = False
+            owned_identity: tuple[int, int] | None = None
             try:
                 restored_fd = os.open(
                     CREATION_RECEIPT_NAME,
@@ -270,25 +271,51 @@ def _self_release_new_wrapper(
                 )
                 # From this point the partial receipt file was created by
                 # THIS invocation (F26: cleanup authority is bound to
-                # actual creation, never to the pathname).
+                # actual creation, never to the pathname). Capture the
+                # exact identity so cleanup can verify the pathname still
+                # holds THIS invocation's partial (P2: a rename-and-
+                # replace during restoration must never be deleted).
+                fd_stat = os.fstat(restored_fd)
+                owned_identity = (fd_stat.st_dev, fd_stat.st_ino)
                 created_here = True
                 _write_all(restored_fd, receipt_data)
                 verify = os.lstat(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
                 if not stat.S_ISREG(verify.st_mode):
                     raise OSError(2, "restored receipt is not a regular file")
+                if (verify.st_dev, verify.st_ino) != owned_identity:
+                    raise OSError(2, "restored receipt pathname was replaced during restoration")
                 return "custody receipt restored and verified"
             except OSError as restore_error:
-                if created_here:
-                    # Remove the PARTIAL receipt file this session
-                    # created — and report the ACTUAL cleanup result
-                    # (never claim removal when the unlink failed).
+                if created_here and owned_identity is not None:
                     try:
-                        os.unlink(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
-                        cleanup = "partial receipt removed"
-                    except OSError as unlink_error:
+                        now = os.lstat(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
+                    except OSError:
+                        now = None
+                    if now is not None and (now.st_dev, now.st_ino) == owned_identity:
+                        # The pathname still holds THIS invocation's
+                        # partial — remove it and report the ACTUAL
+                        # result (never claim removal when unlink fails).
+                        try:
+                            os.unlink(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
+                            cleanup = "partial receipt removed"
+                        except OSError as unlink_error:
+                            cleanup = (
+                                "partial receipt REMAINS at the receipt "
+                                f"pathname (unlink failed: {unlink_error!r})"
+                            )
+                    elif now is None:
                         cleanup = (
-                            "partial receipt REMAINS at the receipt "
-                            f"pathname (unlink failed: {unlink_error!r})"
+                            "the partial receipt created by this "
+                            "invocation no longer exists at the pathname; "
+                            "nothing was deleted"
+                        )
+                    else:
+                        cleanup = (
+                            "the receipt pathname was replaced during "
+                            "restoration by a different file (device "
+                            f"{now.st_dev}, inode {now.st_ino}); it was "
+                            "NOT created by this invocation and was left "
+                            "untouched"
                         )
                 elif isinstance(restore_error, FileExistsError):
                     # F26: a file at the receipt pathname already exists
