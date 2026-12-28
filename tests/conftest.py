@@ -715,6 +715,42 @@ def release_session_temproot() -> bool:
         )
         return False
 
+    def _restore_receipts() -> str:
+        """Restore custody receipts through the held wrapper descriptors.
+        Each restored pathname is verified to still hold the file THIS
+        call wrote (dev+ino captured from the descriptor) before
+        "restored and verified" may be claimed — a rename-and-replace
+        during the write is reported as a restoration failure with the
+        replacement named as the cause, never as verified custody
+        evidence (P2/Codex)."""
+        try:
+            for name, wfd, _dev, _ino, data in receipt_unlinks:
+                restored_fd = os.open(
+                    name,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=wfd,
+                )
+                try:
+                    _write_all(restored_fd, data)
+                    fd_stat = os.fstat(restored_fd)
+                    verified = os.lstat(name, dir_fd=wfd)
+                    if not stat.S_ISREG(verified.st_mode):
+                        raise OSError(2, "restored receipt is not a regular file")
+                    if (verified.st_dev, verified.st_ino) != (
+                        fd_stat.st_dev,
+                        fd_stat.st_ino,
+                    ):
+                        raise OSError(
+                            2,
+                            "restored receipt pathname was replaced during restoration",
+                        )
+                finally:
+                    os.close(restored_fd)
+        except OSError as restore_error:
+            return f"custody receipt RESTORATION FAILED ({restore_error!r})"
+        return "custody receipt restored and verified"
+
     if wrapper is None or identity is None or parent is None:
         return False
 
@@ -949,36 +985,8 @@ def release_session_temproot() -> bool:
                             bound = os.lstat(wrapper.name, dir_fd=parent_fd)
                         except OSError:
                             bound = None
-                        restoration_outcome = (
-                            "custody receipt RESTORATION FAILED (not "
-                            "attempted) — retained wrapper has NO receipt"
-                        )
                         if bound is None or (bound.st_dev, bound.st_ino) != identity:
-                            try:
-                                for name, wfd, _dev, _ino, data in receipt_unlinks:
-                                    restored_fd = os.open(
-                                        name,
-                                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                                        0o600,
-                                        dir_fd=wfd,
-                                    )
-                                    try:
-                                        _write_all(restored_fd, data)
-                                        verified = os.lstat(name, dir_fd=wfd)
-                                        if not stat.S_ISREG(verified.st_mode):
-                                            raise OSError(
-                                                2,
-                                                "restored receipt is not a regular file",
-                                            )
-                                    finally:
-                                        os.close(restored_fd)
-                                restoration_outcome = "custody receipt restored and verified"
-                            except OSError as restore_error:
-                                restoration_outcome = (
-                                    "custody receipt RESTORATION FAILED "
-                                    f"({restore_error!r}) — retained wrapper "
-                                    "has NO receipt"
-                                )
+                            restoration_outcome = _restore_receipts()
                             mutation_error = (
                                 "wrapper binding changed after receipt "
                                 f"unlink; {restoration_outcome}; both "
@@ -993,34 +1001,7 @@ def release_session_temproot() -> bool:
                             # Restore the custody receipt through the
                             # verified wrapper descriptor (truthful
                             # outcome reporting, F20).
-                            restoration_outcome = (
-                                "custody receipt RESTORATION FAILED "
-                                "(receipt absent) — retained wrapper has "
-                                "NO receipt"
-                            )
-                            try:
-                                for name, wfd, _dev, _ino, data in receipt_unlinks:
-                                    restored_fd = os.open(
-                                        name,
-                                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                                        0o600,
-                                        dir_fd=wfd,
-                                    )
-                                    try:
-                                        _write_all(restored_fd, data)
-                                        verified = os.lstat(name, dir_fd=wfd)
-                                        if not stat.S_ISREG(verified.st_mode):
-                                            raise OSError(
-                                                2,
-                                                "restored receipt is not a regular file",
-                                            )
-                                    finally:
-                                        os.close(restored_fd)
-                                restoration_outcome = "custody receipt restored and verified"
-                            except OSError as restore_error:
-                                restoration_outcome = (
-                                    f"custody receipt RESTORATION FAILED ({restore_error!r})"
-                                )
+                            restoration_outcome = _restore_receipts()
                             mutation_error = (
                                 f"wrapper removal failed "
                                 f"({rmdir_error!r}); {restoration_outcome}; "

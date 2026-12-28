@@ -2262,3 +2262,90 @@ def test_restoration_cleanup_verifies_identity_before_unlink(
         os.environ.update(saved_env)
         if wrapper is not None and wrapper.exists():
             shutil.rmtree(wrapper, ignore_errors=True)
+
+
+def test_release_restoration_verifies_identity_before_claiming_verified(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F26/P2 normal-release branch (Codex fault injection): the receipt
+    is renamed-and-replaced DURING the restoration write after a failed
+    wrapper removal. The restore path must compare the pathname's
+    identity with the descriptor it wrote through — a regular foreign
+    replacement must never be reported as "custody receipt restored and
+    verified"."""
+    import conftest
+    from conftest import install_session_temproot, release_session_temproot
+
+    parent = tmp_path / "release-restore-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper = None
+    real_rmdir = os.rmdir
+    foreign_bytes = b'{"replaced-during-release-restore": true}\n'
+    try:
+        wrapper = install_session_temproot()
+        assert wrapper is not None
+
+        def failing_rmdir(path, **kwargs):
+            raise OSError(131, "injected rmdir failure")
+
+        def replacing_write(fd, data):
+            # Perform the real write through the held descriptor, then
+            # simulate a foreign actor replacing the pathname while the
+            # restoration is in flight (the write lands on the MOVED
+            # original; the pathname now holds the sentinel).
+            os.write(fd, data)
+            receipt = wrapper / "creation-receipt.json"
+            os.rename(receipt, wrapper / "creation-receipt.json.moved-away")
+            sfd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(sfd, foreign_bytes)
+            finally:
+                os.close(sfd)
+
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        monkeypatch.setattr(conftest, "_write_all", replacing_write)
+        released = release_session_temproot()
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        assert released is False
+        captured = capsys.readouterr().err
+        assert "restored and verified" not in captured, (
+            "P2: the pathname held a foreign regular replacement; the "
+            f"release must not claim verified restoration: {captured!r}"
+        )
+        assert "RESTORATION FAILED" in captured, (
+            f"restoration must be reported as failed: {captured!r}"
+        )
+        assert "replaced during restoration" in captured, (
+            f"the replacement must be named as the cause: {captured!r}"
+        )
+        # The foreign replacement survived with unchanged bytes.
+        assert (wrapper / "creation-receipt.json").read_bytes() == foreign_bytes
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
