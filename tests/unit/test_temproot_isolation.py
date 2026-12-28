@@ -504,6 +504,7 @@ def _adopt_wrapper(parent: Path) -> tuple[Path, tuple, dict[str, str]]:
         conftest._session_temproot_generated_override,
         conftest._session_temproot_parent,
         conftest._session_original_temproot,
+        getattr(conftest, "_session_receipt_identity", None),
     )
     saved_env = dict(os.environ)
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
@@ -533,6 +534,7 @@ def _restore_wrapper_state(saved: tuple, saved_env: dict[str, str], wrapper: Pat
         conftest._session_temproot_generated_override,
         conftest._session_temproot_parent,
         conftest._session_original_temproot,
+        conftest._session_receipt_identity,
     ) = saved
     os.environ.clear()
     os.environ.update(saved_env)
@@ -722,6 +724,7 @@ def test_install_respects_existing_override(tmp_path: Path) -> None:
         conftest._session_temproot_generated_override,
         conftest._session_temproot_parent,
         conftest._session_original_temproot,
+        getattr(conftest, "_session_receipt_identity", None),
     )
     saved_env = dict(os.environ)
     conftest._session_temproot = None
@@ -749,6 +752,7 @@ def test_install_respects_existing_override(tmp_path: Path) -> None:
             conftest._session_temproot_generated_override,
             conftest._session_temproot_parent,
             conftest._session_original_temproot,
+            conftest._session_receipt_identity,
         ) = saved
         os.environ.clear()
         os.environ.update(saved_env)
@@ -1185,6 +1189,7 @@ def test_self_release_refuses_rename_and_replace_swap(
         conftest._session_temproot_generated_override,
         conftest._session_temproot_parent,
         conftest._session_original_temproot,
+        getattr(conftest, "_session_receipt_identity", None),
     )
     saved_env = dict(os.environ)
     conftest._session_temproot = None
@@ -1252,6 +1257,7 @@ def test_self_release_refuses_rename_and_replace_swap(
             conftest._session_temproot_generated_override,
             conftest._session_temproot_parent,
             conftest._session_original_temproot,
+            conftest._session_receipt_identity,
         ) = saved
         os.environ.clear()
         os.environ.update(saved_env)
