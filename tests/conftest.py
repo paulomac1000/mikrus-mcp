@@ -187,20 +187,27 @@ def _count_owned_wrappers(
 
 
 def _self_release_new_wrapper(
-    candidate: Path, parent: Path, identity: tuple[int, int]
+    candidate: Path,
+    parent: Path,
+    identity: tuple[int, int],
+    created_names: frozenset[str],
 ) -> tuple[bool, str]:
     """F20: remove the JUST-CREATED wrapper after a failed admission
     decision. Every mutation is bound to a verified descriptor: the
     wrapper fd is opened once (O_NOFOLLOW), its fstat must match the
-    recorded identity, only this session's own artifacts (the creation
-    receipt and its tmp file) may be present, each is unlinked through
-    that fd, the directory is rmdir'd through the canonical parent
-    descriptor, and a positive absence readback confirms removal. Any
-    swapped-in substitute, unexpected content, or failure RETAINS the
-    resource. Returns ``(released, restoration_outcome)`` — the outcome
-    string distinguishes: "custody receipt restored and verified",
-    "custody receipt RESTORATION FAILED (err)", and "custody receipt
-    absent (never published)" so callers report truthful dispositions."""
+    recorded identity, and ONLY names this session actually created
+    (``created_names`` — actual creation custody, never a basename
+    allowlist) are unlinked; any other content (a foreign actor can
+    create files inside the fresh wrapper before this session's
+    exclusive open) RETAINS the wrapper with nothing deleted. The
+    directory is rmdir'd through the canonical parent descriptor only
+    when its entire content was this session's own, and a positive
+    absence readback confirms removal. Any swapped-in substitute,
+    uncreated content, or failure RETAINS the resource. Returns
+    ``(released, restoration_outcome)`` — the outcome string
+    distinguishes: "custody receipt restored and verified", "custody
+    receipt RESTORATION FAILED (err)", and "custody receipt absent
+    (never published)" so callers report truthful dispositions."""
     parent_fd: int | None = None
     candidate_fd: int | None = None
     # F22 residual: initialized so the outer OSError handler can never
@@ -219,14 +226,20 @@ def _self_release_new_wrapper(
             return False, (
                 "wrapper descriptor identity changed before removal (not this session's wrapper)"
             )
-        allowed = {CREATION_RECEIPT_NAME, "creation-receipt.json.tmp"}
         with os.scandir(candidate_fd) as entries:
             content = {entry.name for entry in entries}
-        unexpected = content - allowed
-        if unexpected:
+        # F26 (Codex 5077484588): deletion authority is bound to ACTUAL
+        # creation, never to a basename allowlist — a same-UID actor can
+        # create a file inside the fresh wrapper before this session's
+        # exclusive open, and that file must survive the rollback.
+        uncreated = content - created_names
+        if uncreated:
             return False, (
-                "unexpected content in just-created wrapper: retain"
-            )  # not the just-created empty state
+                "content this session did not create is present in the "
+                f"just-created wrapper ({sorted(uncreated)!r}): nothing "
+                "was deleted; the wrapper is retained with that content "
+                "untouched (ownership unknown)"
+            )
         # Read the custody receipt BEFORE removing anything: if the final
         # rmdir fails, the evidence is restored (F20/CodeRabbit 7520).
         # The entry type is checked with lstat BEFORE opening so a FIFO
@@ -510,6 +523,11 @@ def install_session_temproot() -> Path | None:
         # identity); identity uncertain/substituted → NOTHING is deleted,
         # the resource is retained and the uncertainty is reported.
         wrapper_fd: int | None = None
+        # F26: exactly what THIS session created inside the wrapper —
+        # the rollback's deletion authority (a basename allowlist would
+        # let it consume a same-UID actor's file pre-created in the
+        # fresh directory before this session's exclusive open).
+        created_names: set[str] = set()
         try:
             wrapper_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             fd_stat = os.fstat(wrapper_fd)
@@ -544,6 +562,7 @@ def install_session_temproot() -> Path | None:
                 0o600,
                 dir_fd=wrapper_fd,
             )
+            created_names.add("creation-receipt.json.tmp")
             try:
                 _write_all(receipt_tmp_fd, json.dumps(receipt).encode())
             finally:
@@ -554,8 +573,11 @@ def install_session_temproot() -> Path | None:
                 src_dir_fd=wrapper_fd,
                 dst_dir_fd=wrapper_fd,
             )
+            created_names = {CREATION_RECEIPT_NAME}
         except OSError as establishment_error:
-            released, restoration_outcome = _self_release_new_wrapper(candidate, parent, identity)
+            released, restoration_outcome = _self_release_new_wrapper(
+                candidate, parent, identity, frozenset(created_names)
+            )
             if released:
                 # Identity-bound rollback succeeded: nothing retained —
                 # re-raise as the classified environment refusal.
@@ -604,7 +626,7 @@ def install_session_temproot() -> Path | None:
         except OSError as error:
             _detach_session_state(candidate)
             released, enumeration_restoration = _self_release_new_wrapper(
-                candidate, parent, identity
+                candidate, parent, identity, frozenset(created_names)
             )
             if released:
                 raise WrapperBudgetExhausted(
@@ -632,7 +654,9 @@ def install_session_temproot() -> Path | None:
                 "sessions. "
             )
             _detach_session_state(candidate)
-            released, self_release_outcome = _self_release_new_wrapper(candidate, parent, identity)
+            released, self_release_outcome = _self_release_new_wrapper(
+                candidate, parent, identity, frozenset(created_names)
+            )
             if released:
                 raise WrapperBudgetExhausted(
                     message + "This session's just-created wrapper was released. "
