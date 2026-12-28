@@ -935,9 +935,7 @@ def test_informational_invocation_under_exhausted_budget_refuses_without_creatin
     assert "ENVIRONMENT-ADMISSION" in done.stdout + done.stderr
     assert "exceed the retention budget" in done.stdout + done.stderr
     assert "just-created wrapper was released" in done.stdout + done.stderr
-    committed = [
-        p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)
-    ]
+    committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
     assert len(committed) == MAX_SESSION_WRAPPERS
 
     # Over-budget variant (budget+1 pre-created): the read-only pre-check
@@ -954,9 +952,7 @@ def test_informational_invocation_under_exhausted_budget_refuses_without_creatin
     assert done_over.returncode != 0
     assert "ENVIRONMENT-ADMISSION" in done_over.stdout + done_over.stderr
     assert "no wrapper was created" in done_over.stdout + done_over.stderr
-    committed = [
-        p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)
-    ]
+    committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
     assert len(committed) == MAX_SESSION_WRAPPERS + 1
     for wrapper in retained:
         shutil.rmtree(wrapper, ignore_errors=True)
