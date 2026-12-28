@@ -210,31 +210,10 @@ def _self_release_new_wrapper(candidate: Path, parent: Path, identity: tuple[int
                 return False
         for name in content:
             os.unlink(name, dir_fd=candidate_fd)
-        # Identity re-check on the descriptor right before removal.
-        fst = os.fstat(candidate_fd)
-        if (fst.st_dev, fst.st_ino) != identity:
-            if receipt_data is not None:
-                restored = os.open(
-                    CREATION_RECEIPT_NAME,
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                    0o600,
-                    dir_fd=candidate_fd,
-                )
-                try:
-                    os.write(restored, receipt_data)
-                finally:
-                    os.close(restored)
-            return False
-        try:
-            os.rmdir(candidate.name, dir_fd=parent_fd)
-        except OSError:
-            pass
-        try:
-            os.lstat(candidate.name, dir_fd=parent_fd)
-        except FileNotFoundError:
-            return True  # positive absence readback (verified removal)
-        # Removal did not complete: restore custody evidence.
-        if receipt_data is not None:
+
+        def _restore_receipt() -> None:
+            if receipt_data is None:
+                return
             try:
                 restored = os.open(
                     CREATION_RECEIPT_NAME,
@@ -248,6 +227,30 @@ def _self_release_new_wrapper(candidate: Path, parent: Path, identity: tuple[int
                     os.close(restored)
             except OSError:
                 pass
+
+        # Identity re-check on the descriptor right before removal.
+        fst = os.fstat(candidate_fd)
+        if (fst.st_dev, fst.st_ino) != identity:
+            _restore_receipt()
+            return False
+        # Re-verify the PATHNAME binding through the canonical parent
+        # descriptor: a rename-and-replace swap would otherwise leave the
+        # held descriptor pointing at the (moved) original while the
+        # rmdir below deleted the foreign replacement.
+        bound = os.lstat(candidate.name, dir_fd=parent_fd)
+        if (bound.st_dev, bound.st_ino) != identity:
+            _restore_receipt()
+            return False
+        try:
+            os.rmdir(candidate.name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        try:
+            os.lstat(candidate.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return True  # positive absence readback (verified removal)
+        # Removal did not complete: restore custody evidence.
+        _restore_receipt()
         return False
     except OSError:
         return False

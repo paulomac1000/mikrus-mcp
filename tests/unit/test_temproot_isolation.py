@@ -33,6 +33,7 @@ from pathlib import Path
 import pytest
 from conftest import (
     SESSION_TEMPROOT_PREFIX,
+    _self_release_new_wrapper,
     install_session_temproot,
     release_session_temproot,
 )
@@ -1163,3 +1164,57 @@ def test_reclaim_refuses_missing_or_invalid_receipt(tmp_path: Path, child_tempro
     with pytest.raises(AssertionError, match="identity mismatch"):
         _reclaim_child_wrapper(invalid, child_temproot)
     assert reported.is_dir()
+
+
+def test_self_release_refuses_rename_and_replace_swap(tmp_path: Path, child_temproot: Path) -> None:
+    """Codex P2 5069749707: if the wrapper is renamed and its basename is
+    replaced after the binding check, the rmdir through the parent would
+    delete the foreign replacement. The helper must re-verify the
+    pathname binding through the parent descriptor, restore the custody
+    receipt into the (moved) original, and retain both directories."""
+    import conftest
+
+    parent = child_temproot / "swap-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper = None
+    try:
+        wrapper = install_session_temproot()
+        assert wrapper is not None
+        identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
+        # Swap: move the wrapper away, put an empty replacement at the
+        # recorded pathname.
+        kept = parent / f"{wrapper.name}-moved"
+        wrapper.rename(kept)
+        replacement = parent / wrapper.name
+        replacement.mkdir()
+        assert _self_release_new_wrapper(wrapper, parent, identity) is False
+        # The foreign replacement at the original pathname survived; the
+        # original (moved) directory got its custody receipt restored.
+        assert replacement.is_dir()
+        assert kept.is_dir()
+        assert (kept / "creation-receipt.json").is_file()
+    finally:
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        shutil.rmtree(parent, ignore_errors=True)
