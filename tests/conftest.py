@@ -97,11 +97,18 @@ class WrapperBudgetExhausted(Exception):
         retained_path: str | None = None,
         retained_dev: int | None = None,
         retained_ino: int | None = None,
+        ownership: str = "owned",
     ) -> None:
         super().__init__(message)
         self.retained_path = retained_path
         self.retained_dev = retained_dev
         self.retained_ino = retained_ino
+        # "owned": identity established, the resource is this session's
+        # own just-created wrapper. "unknown": identity could not be
+        # established. "substitute": the resource at the pathname is NOT
+        # this session's wrapper. Reclamation instructions are only
+        # appended for "owned" resources.
+        self.ownership = ownership
 
 
 _OWNED_NAME_RE = re.compile(rf"{re.escape(SESSION_TEMPROOT_PREFIX)}\d+-\d+")
@@ -194,8 +201,6 @@ def _self_release_new_wrapper(
     string distinguishes: "custody receipt restored and verified",
     "custody receipt RESTORATION FAILED (err)", and "custody receipt
     absent (never published)" so callers report truthful dispositions."""
-    restoration_outcome = "custody receipt absent (never published)"
-
     parent_fd: int | None = None
     candidate_fd: int | None = None
     try:
@@ -203,17 +208,21 @@ def _self_release_new_wrapper(
         # Re-verify the wrapper binding at its recorded pathname.
         bound = os.lstat(candidate.name, dir_fd=parent_fd)
         if (bound.st_dev, bound.st_ino) != identity:
-            return False, restoration_outcome
+            return False, "wrapper binding changed before removal (not this session's wrapper)"
         candidate_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         fst = os.fstat(candidate_fd)
         if (fst.st_dev, fst.st_ino) != identity:
-            return False, restoration_outcome
+            return False, (
+                "wrapper descriptor identity changed before removal (not this session's wrapper)"
+            )
         allowed = {CREATION_RECEIPT_NAME, "creation-receipt.json.tmp"}
         with os.scandir(candidate_fd) as entries:
             content = {entry.name for entry in entries}
         unexpected = content - allowed
         if unexpected:
-            return False, restoration_outcome  # not the just-created empty state: retain
+            return False, (
+                "unexpected content in just-created wrapper: retain"
+            )  # not the just-created empty state
         # Read the custody receipt BEFORE removing anything: if the final
         # rmdir fails, the evidence is restored (F20/CodeRabbit 7520).
         # The entry type is checked with lstat BEFORE opening so a FIFO
@@ -223,7 +232,7 @@ def _self_release_new_wrapper(
         if CREATION_RECEIPT_NAME in content:
             receipt_stat = os.lstat(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
             if not stat.S_ISREG(receipt_stat.st_mode):
-                return False, restoration_outcome
+                return False, "creation receipt is not a regular file: retain"
             receipt_fd = os.open(
                 CREATION_RECEIPT_NAME,
                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -236,20 +245,16 @@ def _self_release_new_wrapper(
         for name in content:
             entry_stat = os.lstat(name, dir_fd=candidate_fd)
             if not stat.S_ISREG(entry_stat.st_mode):
-                return False, restoration_outcome
+                return False, "wrapper content is not regular: retain"
         for name in content:
             os.unlink(name, dir_fd=candidate_fd)
 
-        restore_note = "custody receipt absent (never published)"
-
-        def _restore_receipt() -> None:
-            # F20 truthful restoration: writes the receipt back through
-            # the verified descriptor and VERIFIES it; updates the
-            # closure's restore_note with the actual outcome.
-            nonlocal restore_note
+        # F22: the restoration helper RETURNS the truthful outcome; every
+        # return path propagates exactly that outcome (the stale initial
+        # string is never reported after a restoration attempt).
+        def _restore_receipt() -> str:
             if receipt_data is None:
-                restore_note = "custody receipt absent (never published)"
-                return
+                return "custody receipt absent (never published)"
             try:
                 restored = os.open(
                     CREATION_RECEIPT_NAME,
@@ -264,19 +269,26 @@ def _self_release_new_wrapper(
                         raise OSError(2, "restored receipt is not a regular file")
                 finally:
                     os.close(restored)
-                restore_note = "custody receipt restored and verified"
+                return "custody receipt restored and verified"
             except OSError as restore_error:
-                restore_note = (
+                # Remove the PARTIAL receipt file this session created —
+                # the retained wrapper then truthfully has NO usable
+                # receipt (uncertainty documented in the outcome).
+                try:
+                    os.unlink(CREATION_RECEIPT_NAME, dir_fd=candidate_fd)
+                except OSError:
+                    pass
+                return (
                     "custody receipt RESTORATION FAILED "
-                    f"({restore_error!r}) — the retained wrapper is at "
-                    "the reported pathname without a receipt; treat it "
+                    f"({restore_error!r}) — partial receipt removed; the "
+                    "retained wrapper has NO usable receipt; treat it "
                     "as unverified"
                 )
 
         # Identity re-check on the descriptor right before removal.
         fst = os.fstat(candidate_fd)
         if (fst.st_dev, fst.st_ino) != identity:
-            _restore_receipt()
+            restoration_outcome = _restore_receipt()
             return False, restoration_outcome
         # Re-verify the PATHNAME binding through the canonical parent
         # descriptor: a rename-and-replace swap would otherwise leave the
@@ -286,10 +298,10 @@ def _self_release_new_wrapper(
         try:
             bound = os.lstat(candidate.name, dir_fd=parent_fd)
         except OSError:
-            _restore_receipt()
+            restoration_outcome = _restore_receipt()
             return False, restoration_outcome
         if (bound.st_dev, bound.st_ino) != identity:
-            _restore_receipt()
+            restoration_outcome = _restore_receipt()
             return False, restoration_outcome
         try:
             os.rmdir(candidate.name, dir_fd=parent_fd)
@@ -297,14 +309,17 @@ def _self_release_new_wrapper(
             # The wrapper may have been renamed after the final identity
             # check — removal did NOT succeed, so the wrapper must be
             # reported as retained (never as released).
-            _restore_receipt()
+            restoration_outcome = _restore_receipt()
             return False, restoration_outcome
         try:
             os.lstat(candidate.name, dir_fd=parent_fd)
         except FileNotFoundError:
-            return True, restoration_outcome  # positive absence readback (verified removal)
+            return True, (
+                "wrapper removed; creation receipt unlinked with it "
+                "(positive absence readback verified)"
+            )
         # Removal did not complete: restore custody evidence.
-        _restore_receipt()
+        restoration_outcome = _restore_receipt()
         return False, restoration_outcome
     except OSError:
         return False, restoration_outcome
@@ -414,6 +429,7 @@ def install_session_temproot() -> Path | None:
                 "docs/ci-troubleshooting.md §5. This is an environment "
                 "precondition failure, not a product test failure.",
                 retained_path=str(candidate),
+                ownership="unknown",
             ) from lstat_error
         if not stat.S_ISDIR(observed.st_mode):
             raise WrapperBudgetExhausted(
@@ -426,6 +442,7 @@ def install_session_temproot() -> Path | None:
                 retained_path=str(candidate),
                 retained_dev=observed.st_dev,
                 retained_ino=observed.st_ino,
+                ownership="substitute",
             )
         identity = (observed.st_dev, observed.st_ino)
         # F18 durable creation custody: a resource-local receipt binds the
@@ -467,6 +484,7 @@ def install_session_temproot() -> Path | None:
                     "is an environment precondition failure, not a "
                     "product test failure.",
                     retained_path=str(candidate),
+                    ownership="substitute",
                 )
             receipt = {
                 "name": candidate.name,
@@ -540,7 +558,10 @@ def install_session_temproot() -> Path | None:
             post_count = _count_owned_wrappers(parent)
         except OSError as error:
             _detach_session_state(candidate)
-            if _self_release_new_wrapper(candidate, parent, identity):
+            released, enumeration_restoration = _self_release_new_wrapper(
+                candidate, parent, identity
+            )
+            if released:
                 raise WrapperBudgetExhausted(
                     "ENVIRONMENT-ADMISSION: cannot enumerate session "
                     f"wrappers under {parent} ({error}); refusing to "
@@ -551,7 +572,7 @@ def install_session_temproot() -> Path | None:
             raise WrapperBudgetExhausted(
                 "ENVIRONMENT-ADMISSION: cannot enumerate session "
                 f"wrappers under {parent} ({error}); refusing to start "
-                "fail-closed.",
+                f"fail-closed. {enumeration_restoration}.",
                 retained_path=str(candidate),
                 retained_dev=identity[0],
                 retained_ino=identity[1],
@@ -1129,14 +1150,33 @@ def pytest_configure(config: pytest.Config) -> None:
         # assertion here can never replace exit 4 with INTERNALERROR.
         detail = str(exhausted)
         if exhausted.retained_path is not None:
-            detail += (
-                " UNRESOLVED DISPOSITION: this session could not safely "
-                "remove its own just-created wrapper; it is RETAINED at "
-                f"{exhausted.retained_path} (device "
-                f"{exhausted.retained_dev}, inode {exhausted.retained_ino}); "
-                "recover it per docs/ci-troubleshooting.md §5 after "
-                "verifying that exact identity."
-            )
+            if exhausted.ownership == "owned":
+                detail += (
+                    " UNRESOLVED DISPOSITION: this session could not safely "
+                    "remove its own just-created wrapper; it is RETAINED at "
+                    f"{exhausted.retained_path} (device "
+                    f"{exhausted.retained_dev}, inode {exhausted.retained_ino}); "
+                    "recover it per docs/ci-troubleshooting.md §5 after "
+                    "verifying that exact identity."
+                )
+            elif exhausted.ownership == "unknown":
+                detail += (
+                    " UNRESOLVED DISPOSITION: a just-created wrapper is "
+                    f"RETAINED at {exhausted.retained_path} with UNKNOWN "
+                    "identity (identity capture failed) — this session "
+                    "makes no custody claim; do NOT delete it; recovery "
+                    "requires qualified attribution per "
+                    "docs/ci-troubleshooting.md §5."
+                )
+            else:  # substitute
+                detail += (
+                    " UNRESOLVED DISPOSITION: the resource at "
+                    f"{exhausted.retained_path} is a SUBSTITUTE (identity "
+                    "mismatch) — this session makes no custody claim over "
+                    "it and did not delete it; recovery requires "
+                    "qualified attribution per "
+                    "docs/ci-troubleshooting.md §5."
+                )
         pytest.exit(detail, returncode=4)
     except OSError as error:
         pytest.exit(

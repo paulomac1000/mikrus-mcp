@@ -28,6 +28,7 @@ import pytest
 from conftest import (
     MIN_FREE_INODES,
     SESSION_TEMPROOT_PREFIX,
+    _self_release_new_wrapper,
     inode_admission_failure,
     install_session_temproot,
     release_session_temproot,
@@ -1409,3 +1410,433 @@ def test_budget_count_unobservable_entry_counts_conservatively(tmp_path: Path) -
     assert count == MAX_SESSION_WRAPPERS, (
         "unobservable matching entry must be counted conservatively"
     )
+
+
+# --- F22: restoration outcome propagation (Cases A and B) -------------------
+
+
+def test_self_release_case_a_rmdir_failure_restoration_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F22 Case A (supervisor reproduction): rmdir fails, receipt
+    restoration SUCCEEDS — the returned outcome must say "restored and
+    verified", not the stale "absent (never published)" string."""
+    import conftest
+
+    parent = tmp_path / "case-a-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper = None
+    try:
+        wrapper = install_session_temproot()
+        assert wrapper is not None
+        identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
+        original_receipt = (wrapper / "creation-receipt.json").read_bytes()
+
+        real_rmdir = os.rmdir
+
+        def failing_rmdir(path, **kwargs):
+            raise OSError(131, "injected rmdir failure")
+
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        released, outcome = _self_release_new_wrapper(wrapper, parent, identity)
+        assert released is False
+        assert outcome == "custody receipt restored and verified", (
+            f"Case A outcome must be truthful: {outcome!r}"
+        )
+        # The retained wrapper kept its receipt with the ORIGINAL bytes.
+        restored_receipt = (wrapper / "creation-receipt.json").read_bytes()
+        assert restored_receipt == original_receipt, (
+            "restored receipt bytes must match the original"
+        )
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
+
+
+def test_self_release_case_b_rmdir_and_restoration_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F22 Case B (supervisor reproduction): rmdir fails AND receipt
+    restoration fails (ENOSPC on the restored fd) — the returned outcome
+    must report "RESTORATION FAILED" with the actual error, and the
+    wrapper must be retained WITHOUT a receipt (truthful absence)."""
+    import conftest
+
+    parent = tmp_path / "case-b-parent"
+    parent.mkdir()
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper = None
+    try:
+        wrapper = install_session_temproot()
+        assert wrapper is not None
+        identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
+
+        real_rmdir = os.rmdir
+        real_write = conftest._write_all
+
+        def failing_rmdir(path, **kwargs):
+            raise OSError(131, "injected rmdir failure")
+
+        def enospc_write(fd, data):
+            raise OSError(28, "injected ENOSPC during restoration")
+
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        monkeypatch.setattr(conftest, "_write_all", enospc_write)
+        released, outcome = _self_release_new_wrapper(wrapper, parent, identity)
+        assert released is False
+        assert "RESTORATION FAILED" in outcome, (
+            f"Case B outcome must report restoration failure: {outcome!r}"
+        )
+        assert "injected ENOSPC" in outcome
+        # The restoration failure removes the PARTIAL receipt file (the
+        # session's own just-created artifact within its own verified
+        # wrapper), so the truthful disposition is: retained wrapper with
+        # NO usable receipt.
+        assert wrapper.is_dir()
+        assert not (wrapper / "creation-receipt.json").exists()
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        monkeypatch.setattr(conftest, "_write_all", real_write)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if wrapper is not None and wrapper.exists():
+            shutil.rmtree(wrapper, ignore_errors=True)
+
+
+# --- F23: caller regression (truthiness negative control) -------------------
+
+
+def test_over_budget_caller_does_not_rely_on_tuple_truthiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F23 negative control: the over-budget caller must branch on the
+    BOOLEAN release result. If tuple truthiness is reintroduced, the
+    truthy (False, outcome) tuple takes the released branch and this
+    test fails on the "just-created wrapper was released" message."""
+    import conftest
+    from conftest import (
+        MAX_SESSION_WRAPPERS,
+        install_session_temproot,
+    )
+
+    parent = tmp_path / "truthiness-parent"
+    parent.mkdir()
+    counter_sequence = iter([MAX_SESSION_WRAPPERS - 1, MAX_SESSION_WRAPPERS - 1])
+
+    def sequenced_counter(root, **kwargs):
+        return next(counter_sequence)
+
+    monkeypatch.setattr(conftest, "_count_owned_wrappers", sequenced_counter)
+
+    saved = (
+        conftest._session_temproot,
+        conftest._session_temproot_identity,
+        conftest._session_temproot_generated_override,
+        conftest._session_temproot_parent,
+        conftest._session_original_temproot,
+    )
+    saved_env = dict(os.environ)
+    conftest._session_temproot = None
+    conftest._session_temproot_identity = None
+    conftest._session_temproot_generated_override = False
+    conftest._session_temproot_parent = None
+    conftest._session_original_temproot = None
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(parent)
+    wrapper = None
+    try:
+        wrapper = install_session_temproot()
+        assert wrapper is not None
+        identity = (os.lstat(wrapper).st_dev, os.lstat(wrapper).st_ino)
+        real_rmdir = os.rmdir
+
+        def failing_rmdir(path, **kwargs):
+            raise OSError(131, "injected rmdir failure")
+
+        monkeypatch.setattr(os, "rmdir", failing_rmdir)
+        released, outcome = conftest._self_release_new_wrapper(wrapper, parent, identity)
+        assert released is False
+        # Only rmdir was injected: restoration SUCCEEDS and the outcome
+        # reports the exact successful disposition.
+        assert outcome == "custody receipt restored and verified", (
+            f"truthiness-case outcome must be truthful: {outcome!r}"
+        )
+        # Retained wrapper exists; receipt RESTORED (restoration
+        # succeeded in this scenario — only rmdir was injected).
+        assert (wrapper / "creation-receipt.json").is_file()
+        # Restore the real rmdir BEFORE fixture-owned cleanup so the
+        # injected failure cannot leak into later operations.
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        shutil.rmtree(wrapper)
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        (
+            conftest._session_temproot,
+            conftest._session_temproot_identity,
+            conftest._session_temproot_generated_override,
+            conftest._session_temproot_parent,
+            conftest._session_original_temproot,
+        ) = saved
+        os.environ.clear()
+        os.environ.update(saved_env)
+
+
+# --- F24: ownership disposition in the configuration-hook output ------------
+
+
+def test_configure_refusal_ownership_dispositions(tmp_path: Path) -> None:
+    """F24: the classified hook refusal reports the correct OWNERSHIP
+    disposition for each failure class — owned (identity established,
+    reclamation instructions present), unknown (identity capture failed,
+    NO reclamation instructions), substitute (identity mismatch, NO
+    custody claim, NO reclamation instructions) — verified against the
+    ACTUAL pytest_configure output."""
+    from conftest import (
+        MAX_SESSION_WRAPPERS,
+        SESSION_TEMPROOT_PREFIX,
+    )
+
+    REPO = REPO_ROOT
+
+    def run_driver(root: Path, extra_setup: str) -> subprocess.CompletedProcess[str]:
+        driver = f"""
+import os, sys
+import _pytest.outcomes
+from pathlib import Path
+sys.path.insert(0, {str(REPO_TESTS)!r})
+import conftest  # noqa: E402
+from conftest import pytest_configure  # noqa: E402
+
+_counter = iter([3, 5])
+conftest._count_owned_wrappers = lambda root, **kw: next(_counter)
+{extra_setup}
+class _NS:
+    collectonly = False
+    basetemp = None
+class _Cfg:
+    option = _NS()
+    rootpath = Path({str(REPO)!r})
+
+os.chdir({str(root)!r})
+try:
+    pytest_configure(_Cfg())
+except _pytest.outcomes.Exit as stop:
+    print("REFUSED", str(stop))
+    sys.exit(stop.returncode if isinstance(stop.returncode, int) else 1)
+print("ADMITTED")
+sys.exit(0)
+"""
+        env = dict(os.environ)
+        env["PYTEST_DEBUG_TEMPROOT"] = str(root)
+        return subprocess.run(  # noqa: S603
+            [sys.executable, "-c", driver],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+
+    # Case 1 — OWNED: post-create budget overflow + rmdir failure so the
+    # session retains its OWN wrapper (identity established).
+    root_owned = tmp_path / "owned-root"
+    root_owned.mkdir()
+    for index in range(MAX_SESSION_WRAPPERS - 1):
+        (root_owned / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
+    done = run_driver(
+        root_owned,
+        extra_setup=(
+            "_real_rmdir = os.rmdir\n"
+            "def _failing_rmdir(path, **kw):\n"
+            "    raise OSError(131, 'injected rmdir failure')\n"
+            "os.rmdir = _failing_rmdir\n"
+        ),
+    )
+    assert done.returncode == 4
+    combined = done.stdout + done.stderr
+    assert "UNRESOLVED DISPOSITION" in combined
+    assert "its own just-created wrapper" in combined
+    assert "recover it per docs/ci-troubleshooting.md" in combined
+    assert "UNKNOWN identity" not in combined
+    assert "NO custody claim" not in combined
+
+    # Case 2 — UNKNOWN: identity capture fails (lstat OSError on the
+    # just-created wrapper). The wrapper is retained; this session makes
+    # NO custody claim and gives NO reclamation instructions.
+    root_unknown = tmp_path / "unknown-root"
+    root_unknown.mkdir()
+    done = run_driver(
+        root_unknown,
+        extra_setup=(
+            "class _BrokenStat:\n"
+            "    st_mode = 0\n"
+            "    st_dev = 0\n"
+            "    st_ino = 0\n"
+            "    st_uid = 0\n"
+            "_real_lstat = os.lstat\n"
+            "def _failing_lstat(path, **kw):\n"
+            "    if 'mikrus-mcp-pytest-' in str(path):\n"
+            "        raise OSError(5, 'injected identity capture failure')\n"
+            "    return _real_lstat(path, **kw)\n"
+            "os.lstat = _failing_lstat\n"
+        ),
+    )
+    assert done.returncode == 4
+    combined = done.stdout + done.stderr
+    assert "UNKNOWN identity" in combined or "could not be captured" in combined
+    assert "makes no custody claim" in combined or ("NO custody claim" in combined)
+    assert "recover it per docs/ci-troubleshooting.md" not in combined.split("UNKNOWN identity")[-1]
+
+    # Case 3 — SUBSTITUTE: post-open fstat reports a shifted inode (the
+    # directory was swapped after creation). NO custody claim.
+    root_sub = tmp_path / "substitute-root"
+    root_sub.mkdir()
+    done = run_driver(
+        root_sub,
+        extra_setup=(
+            "_real_fstat = os.fstat\n"
+            "def _swapping_fstat(fd):\n"
+            "    st = _real_fstat(fd)\n"
+            "    class _S:\n"
+            "        pass\n"
+            "    s = _S()\n"
+            "    for attr in dir(st):\n"
+            "        if attr.startswith('st_'):\n"
+            "            setattr(s, attr, getattr(st, attr))\n"
+            "    s.st_ino = st.st_ino + 1\n"
+            "    return s\n"
+            "os.fstat = _swapping_fstat\n"
+        ),
+    )
+    assert done.returncode == 4
+    combined = done.stdout + done.stderr
+    assert "no longer matches the identity recorded at creation" in combined
+    assert "NOT this session's wrapper" in combined
+    assert "makes no custody claim" in combined
+
+
+def test_configure_refusal_enumeration_failure_plus_failed_rollback(
+    tmp_path: Path,
+) -> None:
+    """F23: the REAL pytest_configure path with post-create enumeration
+    failure PLUS failed rollback — the classified exit 4 is preserved,
+    the just-created wrapper is RETAINED at its exact known identity
+    (path, device, inode in the refusal), and the truthful receipt
+    disposition (restored and verified — the rollback restored it after
+    the failed rmdir) is part of the refusal."""
+    from conftest import MAX_SESSION_WRAPPERS, SESSION_TEMPROOT_PREFIX
+
+    root = tmp_path / "enum-fail-root"
+    root.mkdir()
+    for index in range(MAX_SESSION_WRAPPERS - 1):
+        (root / f"{SESSION_TEMPROOT_PREFIX}424242-{index}").mkdir()
+    driver = f"""
+import os, sys
+import _pytest.outcomes
+from pathlib import Path
+sys.path.insert(0, {str(REPO_TESTS)!r})
+import conftest  # noqa: E402
+from conftest import pytest_configure  # noqa: E402
+
+_calls = 0
+_real_count = conftest._count_owned_wrappers
+
+def _enumeration_failing_counter(root, **kw):
+    global _calls
+    _calls += 1
+    if _calls == 1:
+        return 3  # pre-check: under budget
+    raise OSError(5, "injected post-create enumeration failure")
+
+conftest._count_owned_wrappers = _enumeration_failing_counter
+
+_real_rmdir = os.rmdir
+def _failing_rmdir(path, **kw):
+    if str(path).startswith({SESSION_TEMPROOT_PREFIX!r}):
+        raise OSError(131, "injected rmdir failure")
+    return _real_rmdir(path, **kw)
+os.rmdir = _failing_rmdir
+
+class _NS:
+    collectonly = False
+    basetemp = None
+class _Cfg:
+    option = _NS()
+    rootpath = Path({str(REPO_ROOT)!r})
+
+try:
+    pytest_configure(_Cfg())
+except _pytest.outcomes.Exit as stop:
+    print("REFUSED", str(stop))
+    sys.exit(stop.returncode if isinstance(stop.returncode, int) else 1)
+print("ADMITTED")
+sys.exit(0)
+"""
+    env = dict(os.environ)
+    env["PYTEST_DEBUG_TEMPROOT"] = str(root)
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", driver],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+    assert done.returncode == 4
+    combined = done.stdout + done.stderr
+    assert "REFUSED ENVIRONMENT-ADMISSION" in combined
+    assert "UNRESOLVED DISPOSITION" in combined
+    assert "RETAINED at" in combined
+    assert "custody receipt restored and verified" in combined, (
+        "truthful receipt disposition required in the refusal"
+    )
+    assert "ADMITTED" not in combined
+    # The retained wrapper exists on disk with a restored receipt.
+    committed = [p for p in root.iterdir() if p.name.startswith(SESSION_TEMPROOT_PREFIX)]
+    assert len(committed) == MAX_SESSION_WRAPPERS, f"pre-created + retained: {committed}"
+    retained = [p for p in committed if "424242-" not in p.name]
+    assert len(retained) == 1, f"driver wrapper must be retained: {committed}"
+    receipt = retained[0] / "creation-receipt.json"
+    assert receipt.is_file(), "rollback must restore the custody receipt"
+    shutil.rmtree(root, ignore_errors=True)

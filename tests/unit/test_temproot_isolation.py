@@ -1215,18 +1215,24 @@ def test_self_release_refuses_rename_and_replace_swap(
             return result
 
         monkeypatch.setattr(os, "scandir", swapping_scandir)
+        original_receipt = (wrapper / "creation-receipt.json").read_bytes()
         released, outcome = _self_release_new_wrapper(wrapper, parent, identity)
         assert released is False
-        assert "RESTORATION FAILED" in outcome or "absent" in outcome, (
-            f"binding-change refusal must report restoration truthfully: {outcome}"
+        # The binding-change refusal restores the custody receipt into
+        # the moved original and reports the exact successful disposition.
+        assert outcome == "custody receipt restored and verified", (
+            f"swap-case outcome must be truthful: {outcome!r}"
         )
         # The foreign replacement at the original pathname survived; the
-        # original (moved) directory got its custody receipt restored.
+        # original (moved) directory got its custody receipt restored
+        # with the ORIGINAL bytes.
         replacement = parent / wrapper.name
         kept = parent / f"{wrapper.name}-moved"
         assert replacement.is_dir()
         assert kept.is_dir()
-        assert (kept / "creation-receipt.json").is_file()
+        restored_receipt = kept / "creation-receipt.json"
+        assert restored_receipt.is_file()
+        assert restored_receipt.read_bytes() == original_receipt
     finally:
         (
             conftest._session_temproot,
