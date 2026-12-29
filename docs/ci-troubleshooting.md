@@ -151,8 +151,10 @@ Temporary filesystems used for `/tmp` are often tmpfs with a fixed inode
 budget (commonly ~1M), so inodes — not bytes — are the binding limit. The
 pytest default `tmp_path_retention_policy` (`"all"`) keeps the last 3
 sessions' directories, multiplying one session's footprint threefold
-(~500k inodes steady state), and directories from interrupted runs persist
-until pruned by a later session finish.
+(~500k inodes steady state), and each owned wrapper left by a failing or
+interrupted run persists as bounded retained evidence until it is
+reclaimed exactly per the recovery procedure below — later green
+sessions never prune another session's wrapper.
 
 **Verified mitigation.** Three standard-mechanism controls shipped with
 issue #56:
@@ -168,8 +170,10 @@ issue #56:
    residue (`tmp_path_retention_count` default 3 is a pruning target, not
    an absolute bound; directories with live lock files are protected for 3
    days against concurrent sessions); a killed or crashed session leaves
-   one numbered directory that persists until a later non-green session
-   advances retention or it is removed manually. Cleanup does not rely on
+   one numbered directory that persists inside that session's owned
+   wrapper — the wrapper is retained as bounded evidence and is reclaimed
+   only by the exact-identity procedure below (later green sessions do
+   not prune it). Cleanup does not rely on
    `finally` blocks, so crashes never make retention worse than the default
    policy. Fixture corpus sizes and all assertions are unchanged.
 2. Owned-session isolation (`tests/conftest.py`): pytest's shared
@@ -177,26 +181,48 @@ issue #56:
    classifies directories only by prefix, numbering and lock expiry, so a
    green session could prune another same-UID consumer's directories.
    Every session therefore installs a repo-namespaced wrapper root
-   `mikrus-mcp-pytest-<pid>-<epoch>` (created by, and owned by, that exact
-   session) as its `PYTEST_DEBUG_TEMPROOT`, unless an override or explicit
-   `--basetemp` is in play. The wrapper is removed at session finish only
+   `mikrus-mcp-pytest-<pid>-<epoch-ms>` (created by, and owned by, that exact
+   session) as its `PYTEST_DEBUG_TEMPROOT`. An operator-provided
+   `PYTEST_DEBUG_TEMPROOT` override is respected as the wrapper's PARENT
+   (the owned wrapper is created inside it, not bypassing it); the original
+   override value is restored at release unless the operator replaced it
+   mid-session. An explicit `--basetemp` destination is different: no
+   owned wrapper is created there, and a PRE-EXISTING destination is
+   refused fail-closed (exit code 4) because pytest removes a pre-existing
+   destination at session start — always point `--basetemp` at a fresh
+   path you created. The wrapper is removed at session finish only
    when it holds no retained numbered directories and nothing unrecognized
    (unknown content, substituted symlinks and retained debug residue fail
-   the cleanup closed). Explicit `--basetemp` destinations chosen by an
-   operator follow pytest's own semantics — pytest removes a pre-existing
-   destination at session start, so always point `--basetemp` at a fresh
-   path you created.
+   the cleanup closed).
 3. A session-start admission gate (`tests/conftest.py`) refuses to start the
    suite (exit code 4, message prefixed `ENVIRONMENT-ADMISSION:`) when the
    effective temporary filesystem — an explicit `--basetemp` destination if
    given, otherwise the default temporary root — has fewer than 262,144
-   free inodes: classifying an insufficient-environment condition as a
-   distinct precondition failure instead of a misleading product test
-   failure. The gate performs no cleanup and never deletes or modifies
-   existing resources; its filesystem observation is a `statvfs` call
+   free inodes, OR when the number of `mikrus-mcp-pytest-*`
+   session wrappers under that root exceeds the retention budget
+   (`MAX_SESSION_WRAPPERS`, default 4 — pytest's default retention count
+   of 3 numbered directories plus the active session). The budget bounds
+   ALL owned wrappers — retained evidence from failing/interrupted
+   sessions PLUS active sessions — which is what keeps it enforceable
+   under concurrent admissions: each session's wrapper is created by an
+   exclusive `mkdir` during admission and only then counted, so an
+   over-budget session releases its own just-created wrapper and refuses
+   (simultaneous admissions may over-refuse; the committed total never
+   exceeds the budget). The gate never prunes retained evidence
+   automatically. The budget bounds
+   accumulation independently of inode reporting: filesystems that never
+   report an inode limit (`f_files == 0`, e.g. btrfs dynamic allocation)
+   pass the inode floor but still enforce the wrapper budget, so
+   retained-evidence growth stays finite there. The gate performs no
+   cleanup and never deletes or modifies
+   existing resources; its filesystem observations are a `statvfs` call
+   and a read-only directory listing
    (plus Python's standard one-time temporary-directory discovery, which
-   may create a transient probe file). Unreadable filesystems refuse
-   fail-closed. The gate is an admission-time observation, not a
+   may create a transient probe file). Unreadable or unenumerable
+   filesystems refuse
+   fail-closed. Both checks classify an insufficient-environment condition
+   as a distinct precondition failure instead of a misleading product
+   test failure. The gate is an admission-time observation, not a
    reservation: concurrent consumers can still exhaust the filesystem
    mid-run.
 4. Regression tests (`tests/unit/test_test_resources.py` and
@@ -223,7 +249,7 @@ Every mikrus-mcp session instead isolates its pytest lifecycle inside a
 repo-namespaced wrapper root that the session itself creates:
 
 ```text
-<temporary-root>/mikrus-mcp-pytest-<pid>-<epoch>/
+<temporary-root>/mikrus-mcp-pytest-<pid>-<epoch-ms>/
 ```
 
 The session removes its own wrapper at finish (only while it holds no
@@ -238,22 +264,59 @@ procedure:
    `--basetemp` destination is NOT repository-owned merely because this
    repository used it; reclaim directories inside such overrides only if
    you created them for this repository's sessions.
-2. List `mikrus-mcp-pytest-<pid>-<epoch>` directories directly under that
+2. List `mikrus-mcp-pytest-<pid>-<epoch-ms>` directories directly under that
    filesystem's temporary root — these are the only candidates; ignore the
    shared `pytest-of-<user>` root entirely.
-3. Verify per candidate, immediately before removal: the embedded `<pid>`
-   is not a running process AND has no surviving child process still using
-   the directory (check child pids / open files, not just the pid alone);
-   the path is owned by your UID; it is not a symlink (use `ls -ld`, not
-   `ls -l`); and its contents are structurally pytest-produced — only
-   `pytest-of-<user>` directories, numbered `pytest-<N>` directories,
-   `pytest-current` symlinks, and pytest's own test-artifact entries inside
-   numbered directories. Unknown entries mean unknown ownership: do not
-   remove that wrapper.
-4. Remove exactly the verified wrapper directories (a plain
-   `rm -rf <one verified wrapper>` is acceptable at this point BECAUSE the
-   structural verification passed for that exact path), then independently
-   re-read the directory listing to confirm removal.
+3. Establish DELETION AUTHORITY per candidate — quiescence, UID match,
+   pathname, age and pytest-only structure are ADDITIONAL safety
+   conditions and never substitutes for ownership:
+   * STRONGEST: exact creation custody — the `(device, inode)` identity
+     recorded by the session that created the wrapper (the conftest
+     records it; child sessions can publish it as an identity receipt).
+     Re-verify with `stat -c '%d %i'` immediately before removal (decimal — matching Python st_dev and the creation receipt) and
+     abort on any mismatch.
+   * Otherwise: another QUALIFIED, AUTHORITATIVE attribution of the
+     resource to your own sessions (e.g. your own orchestration audit
+     records binding the wrapper pathname and creation time to a session
+     you ran). Assertions about pid liveness, UID or directory structure
+     alone do NOT establish this.
+   * ADDITIONAL conditions, all required on top of ownership: the
+     embedded `<pid>` is no longer the original owning process (dead, or
+     a recycled pid that started after the `<epoch-ms>` token) and no
+     surviving child process still uses the directory (check child pids /
+     open files); the path is owned by your UID; it is not a symlink
+     (use `ls -ld`, not `ls -l`); contents are structurally
+     pytest-produced — only `pytest-of-<user>` directories, numbered
+     `pytest-<N>` directories, `pytest-current` symlinks, the wrapper's
+     own top-level `creation-receipt.json` regular file (validated
+     against the directory identity as above), the publication tmp
+     `creation-receipt.json.tmp` regular file WHEN its (device, inode)
+     equals the verified receipt's (it is a deliberate second hardlink
+     of the same inode left by successful publication; a mismatching or
+     stale tmp is unknown content → retain), and pytest's own
+     test-artifact entries inside numbered directories.
+     The CANONICAL receipt is the durable custody evidence: the
+     publication companion is OPTIONAL recovery content, and a wrapper
+     holding a valid canonical receipt WITHOUT a companion is fully
+     recoverable under this procedure.
+   * FAILED RESTORATION CONTENT: a wrapper whose restoration failed may
+     contain incomplete or substituted receipt content retained as
+     UNVERIFIED (the session never deletes its own partial restoration
+     output — a pathname unlink can never be identity-conditioned, and
+     failed observation is UNKNOWN, not absence). Such content is
+     evidence, not deletion authority: reclaim it only under the same
+     exact-identity verification as the wrapper itself.
+   * UNCERTAINTY = RETAIN: if ownership cannot be established or any
+     condition is inconclusive, do NOT remove that wrapper. Unknown
+     entries mean unknown ownership.
+4. Re-verify the recorded identity (or qualified attribution) with one
+   final `stat` immediately before removal; remove exactly the verified
+   wrapper directories (a plain `rm -rf <one verified wrapper>` is
+   acceptable at this point BECAUSE deletion authority AND the safety
+   conditions passed for that exact path); then perform a POSITIVE
+   ABSENCE readback — independently re-read the directory listing and
+   confirm the wrapper is gone. NEVER delete the shared `pytest-of-<user>`
+   root itself.
 
 Never delete the whole `pytest-of-<user>` root, any `pytest-<N>` numbered
 directory inside it, or any directory whose ownership you cannot attribute
